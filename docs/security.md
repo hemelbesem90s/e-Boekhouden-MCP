@@ -62,17 +62,18 @@ To avoid storing credentials in plaintext `.env` files:
 ```bash
 python -c "import keyring; keyring.set_password('eboekhouden_mcp', 'secret_token', '<your-token>')"
 ```
-The server checks `keyring.get_password('eboekhouden_mcp', 'secret_token')` when `EBOEKHOUDEN_MCP_SECRET_TOKEN` is unset.
+The server checks `keyring.get_password('eboekhouden_mcp', 'secret_token')` when `EBOEKHOUDEN_MCP_SECRET_TOKEN` is unset. When the web session bridge is enabled with Keyring credentials, `web_session_token` and non-ephemeral domain-scoped device cookies (`web_session_cookies`: `DG`, `LG`, `ISLOGINX`, `L*`, `SVTK`, `EBSRV`, host-scoped `SRVRID`) are persisted in Keyring while short-lived `auth-token` and `ASPSESSIONID*` cookies are filtered out.
 
 ## Autonomous Web Session IP Whitelisting & Proxy Controls
 
-e-Boekhouden enforces a 30-day server-side IP allowlist for web logins (`https://secure20.e-boekhouden.nl`). When a login occurs from an unrecognized IP address, e-Boekhouden blocks immediate login and sends a confirmation link by email.
+e-Boekhouden enforces a 30-day server-side IP allowlist and trusted-device cookie checks for web logins (`https://secure.e-boekhouden.nl` / `https://secure20.e-boekhouden.nl`). When a login occurs from an unrecognized IP address or without trusted-device cookies, e-Boekhouden blocks immediate login and sends a confirmation link by email.
 
 When `EBOEKHOUDEN_MCP_AUTO_WHITELIST_IP=true` (default), `WebSessionClient` handles this challenge automatically (see [ADR 0002](adr/ADR_0002_Web_Session_IP_Whitelist_Workaround.md)):
-1. **Read-Only IMAP Inspection (`BODY.PEEK`)**: The server connects to the configured IMAP inbox (`readonly=True`, 15-second socket timeout) and inspects recent e-Boekhouden confirmation emails using `BODY.PEEK[]`. This guarantees the user's inbox unread status (`\Seen` flag) is never modified.
-2. **Credential Resolution**: IMAP credentials resolve from `EBOEKHOUDEN_MCP_IMAP_*` environment variables, `eboekhouden_mcp` Keyring entries (`--set-imap-credentials`), or existing `grobler_gmail` macOS Keychain items (`email` / `app_password`).
-3. **Recursion Guard**: Only one automatic whitelist attempt is permitted per login flow (`_allow_auto_whitelist=False` on retry).
-4. **Optional Static Egress Proxy**: Operators can set `EBOEKHOUDEN_MCP_WEB_PROXY` (e.g. `socks5://127.0.0.1:1080`) to route all web session requests through a fixed static exit node.
+1. **Persistent Domain-Scoped Cookie Jar**: Long-lived trusted-device cookies are stored via OS Keyring (`web_session_cookies`), isolated by host/domain (`secure.e-boekhouden.nl` vs `.e-boekhouden.nl` vs `secure20.e-boekhouden.nl`) so subsequent token renewals and restarts retain device trust without Chrome database access.
+2. **Read-Only IMAP Inspection (`BODY.PEEK`)**: The server connects to the configured IMAP inbox (`readonly=True`, 15-second socket timeout) and inspects recent e-Boekhouden confirmation emails using `BODY.PEEK[]`. This guarantees the user's inbox unread status (`\Seen` flag) is never modified.
+3. **Credential Resolution**: IMAP credentials resolve from `EBOEKHOUDEN_MCP_IMAP_*` environment variables, `eboekhouden_mcp` Keyring entries (`--set-imap-credentials`), or configured fallback Keyring entries.
+4. **Recursion Guard**: Only one automatic whitelist attempt is permitted per login flow (`auto_whitelist=False` on retry).
+5. **Optional Static Egress Proxy**: Operators can set `EBOEKHOUDEN_MCP_WEB_PROXY` (e.g. `socks5://127.0.0.1:1080`) to route all web session requests through a fixed static exit node.
 
 ## Operator responsibilities
 

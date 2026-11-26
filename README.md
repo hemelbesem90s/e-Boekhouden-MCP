@@ -125,7 +125,7 @@ flowchart TD
 - `update_time_entry`: Updates an existing time entry in `Urenregistratie` via `PUT /v1/api/uur` (hours, date, project, activity, notes, billable status).
 - `delete_time_entry`: Deletes a time entry from `Urenregistratie` via `DELETE /v1/api/uur/{entry_id}`.
 - `invoice_time_entries`: Converts unbilled time entries into an invoice via `POST /v1/api/uur/factureren`, with optional atomic customer reference (`kenmerk`) and invoice text (`factuurtekst`) post-update and PDF regeneration.
-- `update_invoice`: Updates outbound invoice headers (`kenmerk`, `factuurtekst`, date, payment term days, template) via `PUT /v1/api/factuur/model` and triggers invoice PDF regeneration via `GET /v1/api/factuur/pdfinvoiceschedule`.
+- `update_invoice`: Updates outbound invoice headers (`kenmerk`, `factuurtekst`, date, payment term days, template, internal note) and/or line items (`add_items`, `update_items`, `delete_item_ids` / `delete_item_codes` / `delete_item_indices`, or bulk `items` replacement/append) with automatic `EX`/`IN` VAT and total recalculation via `PUT /v1/api/factuur/model` and PDF regeneration via `GET /v1/api/factuur/pdfinvoiceschedule`. When the web session bridge is active, `get_invoice` also enriches line items with `FactuurItem` IDs (`web_items`) for targeted edits.
 - `list_quotes`: Lists commercial quotes (*offertes*) from `/v1/api/offerte/gridtable` with optional filters and metadata (available statuses, templates, users, and next quote number).
 - `get_quote`: Retrieves full quote details by `quote_id` or `quote_number`, including line items (`offerteregel`), dashboard metadata, and attached Digital Archive PDFs.
 - `create_quote`: Creates a commercial quote (*offerte*) via `POST /v1/api/offerte`, inserts line items via `POST /v1/api/offerteregel` (with automatic VAT and revenue ledger resolution), and optionally links an uploaded branded PDF from the Digital Archive.
@@ -229,7 +229,7 @@ eboekhouden-mcp --whitelist-ip "https://secure20.e-boekhouden.nl/overig/login-wh
 eboekhouden-mcp --auto-whitelist-ip
 ```
 
-When `web_username` and `web_password` are stored in Keyring, `WebSessionClient` automatically logs in via `POST /v1/api/auth/login` whenever a session token is missing or expires (`HTTP 401` / `SECURITY_010`), persists the fresh `web_session_token` back to Keyring, and retries the request transparently.
+When `web_username` and `web_password` are stored in Keyring, `WebSessionClient` automatically logs in when a session token is missing or expires (`HTTP 401` / `SECURITY_010`), persists the fresh `web_session_token` **and non-ephemeral trusted-device cookies** (`web_session_cookies`, covering `DG`, `LG`, `ISLOGINX`, `L*`, `SVTK`, `EBSRV`, and host-scoped `SRVRID` while excluding short-lived `auth-token` and `ASPSESSIONID*`) back to Keyring, and replays domain-matched cookies on future logins and retries to prevent repeated new-IP challenge emails across process restarts.
 
 ### Autonomous New-IP Whitelisting Bridge
 
@@ -254,6 +254,7 @@ Settings are configured via environment variables or a `.env` file in the workin
 | `EBOEKHOUDEN_MCP_KEYRING_SERVICE` | No | `eboekhouden_mcp` | Service name used for OS Keyring lookup |
 | `EBOEKHOUDEN_MCP_ENABLE_WEB_SESSION` | No | `false` | Enable web session bridge tools (bank import grid, attachment linking) |
 | `EBOEKHOUDEN_MCP_WEB_SESSION_TOKEN` | No | — | Session authentication token for web session endpoints (or auto-managed via Keyring) |
+| `EBOEKHOUDEN_MCP_WEB_SESSION_COOKIES` | No | — | JSON-serialized persistent trusted-device cookies (or auto-managed via Keyring `web_session_cookies`) |
 | `EBOEKHOUDEN_MCP_WEB_USERNAME` | No | — | Web login username for automatic session renewal (*Optional if stored in Keyring as `web_username`) |
 | `EBOEKHOUDEN_MCP_WEB_PASSWORD` | No | — | Web login password for automatic session renewal (*Optional if stored in Keyring as `web_password`) |
 | `EBOEKHOUDEN_MCP_WEB_TOTP_SECRET` | No | — | Optional Base32 TOTP secret if 2FA is enabled (*Optional if stored in Keyring as `web_totp_secret`) |

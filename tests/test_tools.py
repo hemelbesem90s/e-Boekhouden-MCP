@@ -259,6 +259,92 @@ class TestToolSchemas:
         with pytest.raises(ValidationError):
             SendInvoiceInput(invoice_id=73143509, unexpected_param="bad")
 
+    def test_update_invoice_schema_and_validation(self):
+        from eboekhouden_mcp.web_session.tools import (
+            InvoiceWebItemPatchInput,
+            UpdateInvoiceInput,
+        )
+
+        schema = UpdateInvoiceInput.model_json_schema()
+        assert schema["additionalProperties"] is False
+        assert "invoice_id" in schema["required"]
+        for prop in (
+            "in_ex_vat",
+            "items",
+            "replace_items",
+            "add_items",
+            "update_items",
+            "delete_item_ids",
+            "delete_item_codes",
+            "delete_item_indices",
+        ):
+            assert prop in schema["properties"]
+
+        # Valid line-item payload
+        valid = UpdateInvoiceInput(
+            invoice_id=800100,
+            add_items=[
+                {"description": "Consultancy", "quantity": 2, "price_per_unit": 100.0}
+            ],
+            update_items=[{"id": 1001, "quantity": 3}],
+            delete_item_ids=[1002],
+        )
+        assert valid.delete_item_ids == [1002]
+
+        # Reject unknown fields and non-int/non-positive delete_item_ids
+        with pytest.raises(ValidationError):
+            UpdateInvoiceInput(invoice_id=800100, extra_field=1)
+        with pytest.raises(ValidationError):
+            UpdateInvoiceInput(invoice_id=800100, delete_item_ids=[0])
+
+        # Reject mixing full items with granular ops
+        with pytest.raises(ValidationError):
+            UpdateInvoiceInput(
+                invoice_id=800100,
+                items=[{"description": "X", "price_per_unit": 10.0}],
+                delete_item_ids=[1001],
+            )
+
+        # Reject empty items when replace_items=True
+        with pytest.raises(ValidationError):
+            UpdateInvoiceInput(invoice_id=800100, items=[], replace_items=True)
+
+        # Patch item requires at least one selector
+        with pytest.raises(ValidationError):
+            InvoiceWebItemPatchInput(quantity=5.0)
+
+        p_ok = InvoiceWebItemPatchInput(index=0, quantity=5.0)
+        assert p_ok.index == 0
+
+    @pytest.mark.asyncio
+    async def test_update_invoice_tool_forwards_line_items(self):
+        from unittest.mock import AsyncMock
+
+        from eboekhouden_mcp.web_session.tools import (
+            UpdateInvoiceInput,
+            UpdateInvoiceTool,
+        )
+
+        mock_web = AsyncMock()
+        mock_web.async_update_invoice = AsyncMock(return_value={"success": True})
+        tool = UpdateInvoiceTool(client=mock_web)
+
+        validated = UpdateInvoiceInput(
+            invoice_id=800100,
+            in_ex_vat="EX",
+            add_items=[{"description": "Travel", "price_per_unit": 50.0}],
+            update_items=[{"id": 1001, "cost_center_id": 0}],
+            delete_item_ids=[1002],
+        )
+        res = await tool.execute(None, validated.model_dump())  # type: ignore[arg-type]
+        assert res["success"] is True
+        kwargs = mock_web.async_update_invoice.call_args.kwargs
+        assert kwargs["invoice_id"] == 800100
+        assert kwargs["in_ex_vat"] == "EX"
+        assert kwargs["add_items"][0]["description"] == "Travel"
+        assert kwargs["update_items"] == [{"id": 1001, "cost_center_id": 0}]
+        assert kwargs["delete_item_ids"] == [1002]
+
     def test_tool_inputs_reject_unknown_fields(self):
         with pytest.raises(ValidationError):
             ListRelationsInput(unexpected=True)

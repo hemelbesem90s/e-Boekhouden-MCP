@@ -68,11 +68,80 @@ class GetInvoiceTool(BaseTool):
     description = "Get full details of an invoice by ID, including all line items, totals, VAT amounts, and PDF URL"
     input_schema = GetInvoiceInput
 
+    def __init__(self, web_client: Any = None) -> None:
+        self._web_client = web_client
+
+    def set_client(self, client: Any) -> None:
+        """Optionally attach a web session client to enrich lines with FactuurItem IDs."""
+        self._web_client = client
+
     async def execute(
         self, client: "EBoekhoudenClient", arguments: dict[str, Any]
     ) -> dict[str, Any]:
-        invoice = client.invoices.get(arguments["id"])
-        return invoice.model_dump()
+        invoice_id = int(arguments["id"])
+        invoice = client.invoices.get(invoice_id)
+        data = invoice.model_dump()
+
+        if self._web_client is not None and hasattr(
+            self._web_client, "async_get_invoice_items"
+        ):
+            has_auth = bool(
+                getattr(self._web_client, "auth_token", None)
+                or (
+                    getattr(self._web_client, "username", None)
+                    and getattr(self._web_client, "password", None)
+                )
+                or getattr(self._web_client, "_async_http", None) is not None
+                or not hasattr(self._web_client, "auth_token")
+            )
+            if has_auth:
+                try:
+                    web_items = await self._web_client.async_get_invoice_items(
+                        invoice_id
+                    )
+                except Exception:  # nosec B110
+                    web_items = None
+
+                if isinstance(web_items, list) and web_items:
+                    rest_items = data.get("items")
+                    if isinstance(rest_items, list) and rest_items:
+                        if len(rest_items) == len(web_items):
+                            for rest_item, web_item in zip(rest_items, web_items):
+                                if isinstance(rest_item, dict) and isinstance(
+                                    web_item, dict
+                                ):
+                                    if web_item.get("id") is not None:
+                                        rest_item["id"] = int(web_item["id"])
+                                    if web_item.get("volgorde") is not None:
+                                        rest_item["volgorde"] = web_item["volgorde"]
+                        else:
+                            used_indices: set[int] = set()
+                            for rest_item in rest_items:
+                                if not isinstance(rest_item, dict):
+                                    continue
+                                r_code = str(rest_item.get("code") or "")
+                                r_desc = str(rest_item.get("description") or "")
+                                for idx, web_item in enumerate(web_items):
+                                    if idx in used_indices or not isinstance(
+                                        web_item, dict
+                                    ):
+                                        continue
+                                    w_code = str(web_item.get("code") or "")
+                                    w_desc = str(web_item.get("omschrijving") or "")
+                                    if (r_code and r_code == w_code) or (
+                                        r_desc and r_desc == w_desc
+                                    ):
+                                        if web_item.get("id") is not None:
+                                            rest_item["id"] = int(web_item["id"])
+                                        if web_item.get("volgorde") is not None:
+                                            rest_item["volgorde"] = web_item["volgorde"]
+                                        used_indices.add(idx)
+                                        break
+                    data["web_items"] = [
+                        dict(w) for w in web_items if isinstance(w, dict)
+                    ]
+
+        return data
 
 
 class InvoiceItemInput(ToolSchema):

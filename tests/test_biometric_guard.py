@@ -173,6 +173,34 @@ def test_format_write_prompt_time_and_invoice_update():
         == "e-Boekhouden MCP: Approve PUT Invoice Header for Invoice ID 73221294 (Reference: 26071E)?"
     )
 
+    p_inv_items = format_write_prompt(
+        "update_invoice",
+        {
+            "invoice_id": 800100,
+            "reference": "INV-1",
+            "add_items": [{"description": "A"}, {"description": "B"}],
+            "update_items": [{"id": 1}],
+            "delete_item_ids": [99],
+        },
+    )
+    assert (
+        p_inv_items
+        == "e-Boekhouden MCP: Approve PUT Invoice for Invoice ID 800100 (Reference: INV-1) [+2 add, ~1 update, -1 delete]?"
+    )
+
+    p_inv_replace = format_write_prompt(
+        "update_invoice",
+        {
+            "invoice_id": 800100,
+            "items": [{"description": "Only"}],
+            "replace_items": True,
+        },
+    )
+    assert (
+        p_inv_replace
+        == "e-Boekhouden MCP: Approve PUT Invoice for Invoice ID 800100 [replace 1 line(s)]?"
+    )
+
 
 def test_format_write_prompt_mutation_with_explicit_amount():
     prompt = format_write_prompt(

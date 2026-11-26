@@ -73,7 +73,7 @@ The server registers 84 tools across four architectural layers. The default surf
 | `update_time_entry` | Update an existing time entry via `PUT /v1/api/uur`. | Opt-in Write |
 | `delete_time_entry` | Delete a time entry from `Urenregistratie` via `DELETE /v1/api/uur/{entry_id}`. | Opt-in Write |
 | `invoice_time_entries` | Convert unbilled time entries into an invoice via `POST /v1/api/uur/factureren` with optional header update. | Opt-in Write |
-| `update_invoice` | Update outbound invoice headers (`kenmerk`, `factuurtekst`, date, payment terms) via `PUT /v1/api/factuur/model` and regenerate PDF. | Opt-in Write |
+| `update_invoice` | Update outbound invoice headers (`reference`/`kenmerk`, `invoice_text`, `date`, `payment_term_days`, `template_id`, `internal_note`) and/or line items (`add_items`, `update_items`, `delete_item_ids`/`codes`/`indices`, or full `items` replacement) with automatic VAT and total recalculation via `PUT /v1/api/factuur/model` and PDF regeneration. | Opt-in Write |
 | `list_quotes` | List quotes (*offertes*) with optional filters and available statuses/templates/next number. | Read-only |
 | `get_quote` | Get full details of a quote by ID or quote number, including line items and attached files. | Read-only |
 | `create_quote` | Create a commercial quote (*offerte*), insert line items, and optionally attach a PDF from the Digital Archive. | Opt-in Write |

@@ -109,6 +109,11 @@ class EBoekhoudenMCPServer:
                     if self.config.imap_password
                     else None
                 ),
+                cookies=(
+                    self.config.web_session_cookies.get_secret_value()
+                    if self.config.web_session_cookies
+                    else None
+                ),
             )
             for tool_name in WEB_SESSION_TOOL_NAMES:
                 registered_tool = self.registry.get(tool_name)
@@ -116,6 +121,9 @@ class EBoekhoudenMCPServer:
                     registered_tool, "set_client"
                 ):
                     registered_tool.set_client(web_client)
+            get_invoice_tool = self.registry.get("get_invoice")
+            if get_invoice_tool is not None and hasattr(get_invoice_tool, "set_client"):
+                get_invoice_tool.set_client(web_client)
 
         # Create SDK config
         self._sdk_config = EBoekhoudenConfig(
@@ -461,7 +469,10 @@ def main() -> None:
         return
 
     if args.refresh_web_token:
-        from eboekhouden_mcp.web_session.tools import _lookup_live_web_credentials
+        from eboekhouden_mcp.web_session.tools import (
+            _lookup_live_web_cookies,
+            _lookup_live_web_credentials,
+        )
         from eboekhouden_mcp.web_session.client import WebSessionClient
 
         user, pwd, totp = _lookup_live_web_credentials()
@@ -471,11 +482,13 @@ def main() -> None:
                 file=sys.stderr,
             )
             raise SystemExit(2)
+        cookies_raw = _lookup_live_web_cookies()
         web_client = WebSessionClient(
             username=user,
             password=pwd,
             totp_secret=totp or None,
             persist_to_keyring=True,
+            cookies=cookies_raw or None,
         )
         try:
             web_client.login(persist_to_keyring=True)
@@ -494,15 +507,20 @@ def main() -> None:
         return
 
     if args.whitelist_ip:
-        from eboekhouden_mcp.web_session.tools import _lookup_live_web_credentials
+        from eboekhouden_mcp.web_session.tools import (
+            _lookup_live_web_cookies,
+            _lookup_live_web_credentials,
+        )
         from eboekhouden_mcp.web_session.client import WebSessionClient
 
         user, pwd, totp = _lookup_live_web_credentials()
+        cookies_raw = _lookup_live_web_cookies()
         web_client = WebSessionClient(
             username=user or None,
             password=pwd or None,
             totp_secret=totp or None,
             persist_to_keyring=bool(user and pwd),
+            cookies=cookies_raw or None,
         )
         try:
             res = web_client.whitelist_ip(args.whitelist_ip)
@@ -515,7 +533,10 @@ def main() -> None:
             raise SystemExit(1) from None
 
     if args.auto_whitelist_ip:
-        from eboekhouden_mcp.web_session.tools import _lookup_live_web_credentials
+        from eboekhouden_mcp.web_session.tools import (
+            _lookup_live_web_cookies,
+            _lookup_live_web_credentials,
+        )
         from eboekhouden_mcp.web_session.client import WebSessionClient
         from eboekhouden_mcp.web_session.email_whitelist import poll_for_whitelist_code
 
@@ -529,11 +550,13 @@ def main() -> None:
             raise SystemExit(1)
         print(f"Found verification link/code: {code}. Submitting IP whitelist...")
         user, pwd, totp = _lookup_live_web_credentials()
+        cookies_raw = _lookup_live_web_cookies()
         web_client = WebSessionClient(
             username=user or None,
             password=pwd or None,
             totp_secret=totp or None,
             persist_to_keyring=bool(user and pwd),
+            cookies=cookies_raw or None,
         )
         try:
             res = web_client.whitelist_ip(code)

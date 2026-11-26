@@ -95,9 +95,10 @@ We implement a **3-Tier Hybrid Architecture**:
 ```
 
 ### Architectural Pillars:
-1. **Tier 1: Device Consistency & Cookie Persistence**:
+1. **Tier 1: Device Consistency & Persistent Domain-Scoped Cookie Jar**:
    - Align User-Agent with host OS (macOS Chrome when on Darwin).
-   - In-memory cookie jar propagates `SRVRID`, `DG`, `LG`, and `v1_sessionKey`.
+   - Maintain a domain/path-scoped cookie jar (`_cookie_records` synced with `httpx.Cookies`) across `login`, `_login_via_v1_session`, and `whitelist_ip`, preventing host-specific `SRVRID` collisions between `secure.e-boekhouden.nl` and `secure20.e-boekhouden.nl` while preserving `.e-boekhouden.nl` (`EBSRV`) and trusted-device cookies (`DG`, `LG`, `ISLOGINX`, `L*`, `SVTK`).
+   - Persist non-ephemeral cookies cleanly across process restarts via OS Keyring (`web_session_cookies`) / `EBOEKHOUDEN_MCP_WEB_SESSION_COOKIES`, excluding short-lived `auth-token` and `ASPSESSIONID*` cookies.
 2. **Tier 2: Configurable Egress Proxy (`EBOEKHOUDEN_MCP_WEB_PROXY`)**:
    - Standard HTTP/SOCKS5 proxy support passed to `httpx.Client` and `httpx.AsyncClient`.
    - Allows operators to route web traffic through Tailscale or fixed VPS nodes if desired.
@@ -105,7 +106,7 @@ We implement a **3-Tier Hybrid Architecture**:
    - Transparently catches `IPVerificationRequiredError` during synchronous or asynchronous `login()`.
    - Polls IMAP using `BODY.PEEK` (read-only, zero user inbox disruption) for e-Boekhouden authorization email.
    - Extracts approval link/code and executes `POST /v1/api/loginwhitelist/whitelist`.
-   - Completes login and returns fresh JWT token to resume the caller's request seamlessly.
+   - Completes login and returns fresh JWT token + updated trusted-device cookies to resume the caller's request seamlessly.
    - Fails closed to clear error messaging if email credentials are unavailable or polling times out.
 
 ---
@@ -113,9 +114,8 @@ We implement a **3-Tier Hybrid Architecture**:
 ## 4. Consequences & Verification
 
 - **Positive**:
-  - Background MCP tools (`list_time_entries`, `get_unprocessed_bank_transactions`, `list_quotes`, `list_archive_folders`) no longer break when laptop connects from new networks.
+  - Background MCP tools (`list_time_entries`, `get_unprocessed_bank_transactions`, `list_quotes`, `list_archive_folders`, `update_invoice`) stay authenticated across session renewals and server restarts without triggering repeated `"Login vanaf nieuw IP-adres"` confirmation emails when running from an already-trusted network/host.
   - Zero disruption to user's mailbox: emails inspected via `BODY.PEEK` remain unread.
-  - 30-day IP whitelist persistence reduces email polling to once a month per network location.
+  - 30-day IP whitelist persistence combined with Keyring-persisted trusted-device cookies minimizes email verification challenges.
 - **Test Coverage**:
-  - Full suite expanded to 206 unit and integration tests passing with 100% pass rate.
-  - Includes mocked IMAP polling, HTML link extraction, auto-login recursion prevention, proxy configuration, and timeout fallback.
+  - Mocked unit and integration tests cover `Set-Cookie` parsing, cross-host `SRVRID` isolation (`secure.e-boekhouden.nl` vs `secure20.e-boekhouden.nl`), ephemeral cookie filtering, Keyring round-trip persistence (`web_session_cookies`), IMAP `BODY.PEEK` polling, HTML link extraction, auto-login recursion prevention, proxy configuration, and timeout fallback.

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -63,6 +63,26 @@ def _lookup_live_web_credentials() -> tuple[str, str, str]:
     return username.strip(), password.strip(), totp_secret.strip()
 
 
+def _lookup_live_web_cookies() -> str:
+    """Read the freshest serialized web session cookies from environment or OS keyring."""
+    cookies_raw = os.environ.get(
+        "EBOEKHOUDEN_MCP_WEB_SESSION_COOKIES"
+    ) or os.environ.get("EBOEKHOUDEN_WEB_SESSION_COOKIES", "")
+    if not cookies_raw:
+        service_name = os.environ.get(
+            "EBOEKHOUDEN_MCP_KEYRING_SERVICE", "eboekhouden_mcp"
+        )
+        try:
+            from eboekhouden_mcp.config import get_keyring_secret
+
+            keyring_cookies = get_keyring_secret(service_name, "web_session_cookies")
+            if keyring_cookies:
+                cookies_raw = keyring_cookies
+        except Exception:  # nosec B110
+            pass
+    return cookies_raw.strip() if cookies_raw else ""
+
+
 def _resolve_web_client(
     client_override: WebSessionClient | None = None,
 ) -> WebSessionClient:
@@ -85,10 +105,16 @@ def _resolve_web_client(
                     password=live_pass or None,
                     totp_secret=live_totp or None,
                 )
+            live_cookies = _lookup_live_web_cookies()
+            if live_cookies and live_cookies != getattr(
+                client_override, "_last_persisted_cookies_json", ""
+            ):
+                client_override.set_cookies(live_cookies)
         return client_override
 
     token = _lookup_live_web_token()
     username, password, totp_secret = _lookup_live_web_credentials()
+    cookies = _lookup_live_web_cookies()
     service_name = os.environ.get("EBOEKHOUDEN_MCP_KEYRING_SERVICE", "eboekhouden_mcp")
     base_url = os.environ.get(
         "EBOEKHOUDEN_MCP_WEB_SESSION_BASE_URL", "https://secure20.e-boekhouden.nl"
@@ -113,6 +139,7 @@ def _resolve_web_client(
         persist_to_keyring=bool(username and password),
         proxy=proxy,
         auto_whitelist_on_ip_challenge=auto_whitelist,
+        cookies=cookies or None,
     )
 
 
@@ -1886,6 +1913,132 @@ class InvoiceTimeEntriesTool(BaseTool):
         )
 
 
+class InvoiceWebItemCreateInput(ToolSchema):
+    """Input schema for inserting a new line item on an existing invoice."""
+
+    description: str = Field(
+        min_length=1, description="Line item description (omschrijving)"
+    )
+    quantity: float = Field(default=1.0, description="Quantity (aantal), default 1.0")
+    price_per_unit: float = Field(
+        description="Unit price excluding or including VAT depending on in_ex_vat"
+    )
+    vat_code: str = Field(
+        default="HOOG_VERK_21",
+        description="VAT code (btw), e.g., HOOG_VERK_21, LAAG_VERK_9, GEEN, BI_EU_VERK_D, VERL_VERK_L9",
+    )
+    ledger_id: int | None = Field(
+        default=None,
+        ge=1,
+        description="Revenue ledger account ID (grootboekId); auto-resolved if omitted",
+    )
+    cost_center_id: int | None = Field(
+        default=None, ge=0, description="Optional cost center ID (kostenplaatsId)"
+    )
+    unit_id: int | None = Field(
+        default=None, ge=0, description="Optional unit ID (eenheidId)"
+    )
+    product_id: int | None = Field(
+        default=None, ge=0, description="Optional product/article ID (artikelId)"
+    )
+    code: str | None = Field(
+        default=None, max_length=50, description="Optional article / line item code"
+    )
+    discount: float | None = Field(
+        default=None,
+        ge=0,
+        description="Optional line discount amount or percentage (korting)",
+    )
+    discount_is_percentage: bool = Field(
+        default=True,
+        description="Whether discount is a percentage (True) or fixed amount (False)",
+    )
+    volgorde: int | None = Field(
+        default=None, ge=0, description="Optional 0-based line sort order (volgorde)"
+    )
+
+
+class InvoiceWebItemPatchInput(ToolSchema):
+    """Input schema for patching an existing invoice line item in-place."""
+
+    id: int | None = Field(
+        default=None,
+        ge=1,
+        description="Existing FactuurItem ID to update (preferred selector)",
+    )
+    index: int | None = Field(
+        default=None,
+        ge=0,
+        description="0-based sorted position of the existing line item to update",
+    )
+    match_code: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=50,
+        description="Existing line item code to match when also updating code",
+    )
+    code: str | None = Field(
+        default=None,
+        max_length=50,
+        description="Existing item code to match (if id/index/match_code omitted) or new code to assign",
+    )
+    description: str | None = Field(
+        default=None,
+        min_length=1,
+        description="New line item description (omschrijving)",
+    )
+    quantity: float | None = Field(default=None, description="New quantity (aantal)")
+    price_per_unit: float | None = Field(
+        default=None,
+        description="New unit price excluding or including VAT depending on in_ex_vat",
+    )
+    vat_code: str | None = Field(default=None, description="New VAT code (btw)")
+    ledger_id: int | None = Field(
+        default=None, ge=1, description="New revenue ledger account ID (grootboekId)"
+    )
+    cost_center_id: int | None = Field(
+        default=None,
+        ge=0,
+        description="New cost center ID (kostenplaatsId; pass 0 to clear)",
+    )
+    unit_id: int | None = Field(
+        default=None,
+        ge=0,
+        description="New unit ID (eenheidId; pass 0 to clear)",
+    )
+    product_id: int | None = Field(
+        default=None,
+        ge=0,
+        description="New product/article ID (artikelId; pass 0 to clear)",
+    )
+    discount: float | None = Field(
+        default=None,
+        ge=0,
+        description="New line discount amount or percentage (korting)",
+    )
+    discount_is_percentage: bool | None = Field(
+        default=None,
+        description="Whether discount is a percentage (True) or fixed amount (False)",
+    )
+    volgorde: int | None = Field(
+        default=None, ge=0, description="New 0-based line sort order (volgorde)"
+    )
+
+    @model_validator(mode="after")
+    def _validate_selector(self) -> "InvoiceWebItemPatchInput":
+        if (
+            self.id is None
+            and self.index is None
+            and not self.match_code
+            and not self.code
+        ):
+            raise ValueError(
+                "Each item in update_items must specify at least one selector: "
+                "'id', 'index', 'match_code', or 'code'."
+            )
+        return self
+
+
 class UpdateInvoiceInput(ToolSchema):
     """Input schema for update_invoice."""
 
@@ -1909,19 +2062,72 @@ class UpdateInvoiceInput(ToolSchema):
     internal_note: str | None = Field(
         default=None, description="Internal note (notitie)"
     )
+    in_ex_vat: Literal["EX", "IN"] | None = Field(
+        default=None,
+        description="VAT pricing mode ('EX' excl VAT or 'IN' incl VAT; defaults to invoice setting)",
+    )
+    items: list[InvoiceWebItemCreateInput] | None = Field(
+        default=None,
+        description="Full line-item list replacement (or bulk append if replace_items=False). Cannot be combined with add_items, update_items, or delete_item_*.",
+    )
+    replace_items: bool = Field(
+        default=True,
+        description="When 'items' is provided: True deletes all existing lines and inserts 'items'; False appends 'items' to existing lines.",
+    )
+    add_items: list[InvoiceWebItemCreateInput] | None = Field(
+        default=None, description="Line items to insert onto the existing invoice"
+    )
+    update_items: list[InvoiceWebItemPatchInput] | None = Field(
+        default=None,
+        description="Existing line items to patch in-place (matched by id, 0-based index, match_code, or unique code)",
+    )
+    delete_item_ids: list[Annotated[int, Field(ge=1)]] | None = Field(
+        default=None, description="Existing FactuurItem integer IDs to delete"
+    )
+    delete_item_codes: list[str] | None = Field(
+        default=None,
+        description="Existing line item codes to delete (must match uniquely)",
+    )
+    delete_item_indices: list[Annotated[int, Field(ge=0)]] | None = Field(
+        default=None,
+        description="0-based sorted positions of existing line items to delete",
+    )
     confirm_write: bool | None = Field(
         default=None,
-        description="Explicit confirmation flag for updating an invoice header",
+        description="Explicit confirmation flag for updating an invoice",
     )
+
+    @model_validator(mode="after")
+    def _validate_item_operation_modes(self) -> "UpdateInvoiceInput":
+        if self.items is not None and any(
+            x is not None
+            for x in (
+                self.add_items,
+                self.update_items,
+                self.delete_item_ids,
+                self.delete_item_codes,
+                self.delete_item_indices,
+            )
+        ):
+            raise ValueError(
+                "Cannot combine 'items' with granular 'add_items', 'update_items', or 'delete_item_*' parameters."
+            )
+        if self.items is not None and self.replace_items and len(self.items) == 0:
+            raise ValueError(
+                "Invoice must retain at least one line item when replace_items=True."
+            )
+        return self
 
 
 class UpdateInvoiceTool(BaseTool):
-    """Update outbound invoice headers and regenerate PDF."""
+    """Update outbound invoice headers and/or line items and regenerate PDF."""
 
     name = "update_invoice"
     description = (
-        "Update existing invoice headers (reference/kenmerk, invoice_text/factuurtekst, "
-        "date, payment terms, template) via PUT /v1/api/factuur/model and trigger PDF invoice regeneration."
+        "Update an existing invoice's headers (reference/kenmerk, invoice_text/factuurtekst, "
+        "date, payment terms, template, internal_note) and/or line items (add_items, update_items, "
+        "delete_item_ids/codes/indices, or full items replacement) with automatic VAT and total "
+        "recalculation via PUT /v1/api/factuur/model and PDF regeneration."
     )
     input_schema = UpdateInvoiceInput
 
@@ -1936,6 +2142,20 @@ class UpdateInvoiceTool(BaseTool):
         self, client: "EBoekhoudenClient", arguments: dict[str, Any]
     ) -> dict[str, Any]:
         web_client = _resolve_web_client(self._web_client)
+        raw_items = arguments.get("items")
+        raw_add = arguments.get("add_items")
+        raw_update = arguments.get("update_items")
+
+        def _dump_items(entries: list[Any] | None) -> list[dict[str, Any]] | None:
+            if entries is None:
+                return None
+            return [
+                e.model_dump(exclude_none=True)
+                if hasattr(e, "model_dump")
+                else {k: v for k, v in dict(e).items() if v is not None}
+                for e in entries
+            ]
+
         return await web_client.async_update_invoice(
             invoice_id=int(arguments["invoice_id"]),
             reference=arguments.get("reference"),
@@ -1944,6 +2164,14 @@ class UpdateInvoiceTool(BaseTool):
             payment_term_days=arguments.get("payment_term_days"),
             template_id=arguments.get("template_id"),
             internal_note=arguments.get("internal_note"),
+            in_ex_vat=arguments.get("in_ex_vat"),
+            items=_dump_items(raw_items),
+            replace_items=bool(arguments.get("replace_items", True)),
+            add_items=_dump_items(raw_add),
+            update_items=_dump_items(raw_update),
+            delete_item_ids=arguments.get("delete_item_ids"),
+            delete_item_codes=arguments.get("delete_item_codes"),
+            delete_item_indices=arguments.get("delete_item_indices"),
         )
 
 

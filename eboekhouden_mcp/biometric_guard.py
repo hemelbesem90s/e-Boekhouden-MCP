@@ -197,6 +197,24 @@ def format_write_prompt(tool_name: str, arguments: dict[str, Any]) -> str:
         inv_id = args.get("invoice_id", "[Invoice]")
         ref = args.get("reference")
         ref_str = f" (Reference: {ref})" if ref else ""
+        ops: list[str] = []
+        if args.get("items") is not None:
+            mode = "append" if args.get("replace_items") is False else "replace"
+            ops.append(f"{mode} {len(args['items'])} line(s)")
+        if args.get("add_items"):
+            ops.append(f"+{len(args['add_items'])} add")
+        if args.get("update_items"):
+            ops.append(f"~{len(args['update_items'])} update")
+        del_count = (
+            len(args.get("delete_item_ids") or [])
+            + len(args.get("delete_item_codes") or [])
+            + len(args.get("delete_item_indices") or [])
+        )
+        if del_count:
+            ops.append(f"-{del_count} delete")
+        if ops:
+            ops_str = ", ".join(ops)
+            return f"e-Boekhouden MCP: Approve PUT Invoice for Invoice ID {inv_id}{ref_str} [{ops_str}]?"
         return f"e-Boekhouden MCP: Approve PUT Invoice Header for Invoice ID {inv_id}{ref_str}?"
 
     # Deletions

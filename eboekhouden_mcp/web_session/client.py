@@ -5,8 +5,11 @@ from __future__ import annotations
 import base64
 import copy
 import datetime as dt
+import email.utils
 import hashlib
 import hmac
+import http.cookiejar
+import json
 import logging
 import re
 import secrets
@@ -14,7 +17,7 @@ import struct
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -225,15 +228,35 @@ def parse_gridtable_rows(raw_data: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+_ZERO_VAT_PREFIXES = (
+    "VERL",
+    "BI_EU",
+    "BU_EU",
+    "GEEN",
+    "VRIJ",
+    "AFST",
+    "BE_IC",
+    "BE_VERL",
+    "BE_EXP",
+    "BE_0",
+)
+
+
 def _vat_rate_for_code(btw_code: str | None) -> float:
     """Resolve VAT rate multiplier from an e-Boekhouden BTW code."""
     if not btw_code:
         return 0.0
-    code = btw_code.upper()
+    code = btw_code.strip().upper()
+    if code.startswith(_ZERO_VAT_PREFIXES):
+        return 0.0
     if "21" in code:
         return 0.21
+    if "12" in code:
+        return 0.12
     if "9" in code:
         return 0.09
+    if "6" in code or code in ("LAAG_VERK", "LAAG_INK"):
+        return 0.06
     return 0.0
 
 
@@ -584,6 +607,767 @@ def _extract_v1_error_message(html_text: str) -> str | None:
     return text if text else None
 
 
+# --------------------------------------------------------------------------- #
+# Persistent Domain-Aware Cookie Jar Helpers
+# --------------------------------------------------------------------------- #
+
+_EPHEMERAL_COOKIE_PREFIXES = ("aspsessionid",)
+_EXCLUDED_PERSIST_COOKIE_NAMES = frozenset({"auth-token"})
+
+
+def _is_ephemeral_cookie(name: str) -> bool:
+    """Return True if a cookie is an ephemeral session token excluded from persistent cookie jar."""
+    low = name.strip().lower()
+    if not low or low in _EXCLUDED_PERSIST_COOKIE_NAMES:
+        return True
+    return any(low.startswith(prefix) for prefix in _EPHEMERAL_COOKIE_PREFIXES)
+
+
+def _cookie_record_key(name: str, domain: str, path: str) -> tuple[str, str, str]:
+    """Build normalized dictionary key for a cookie record."""
+    return (name, domain.strip().lower(), path or "/")
+
+
+def _parse_set_cookie_header(
+    header_val: str, *, request_host: str
+) -> tuple[dict[str, Any] | None, bool]:
+    """Parse a single Set-Cookie header into a structured record and deletion flag."""
+    segments = [seg.strip() for seg in header_val.split(";") if seg.strip()]
+    if not segments or "=" not in segments[0]:
+        return None, False
+
+    cname, cval = segments[0].split("=", 1)
+    cname = cname.strip()
+    cval = cval.strip()
+    if not cname:
+        return None, False
+
+    domain = request_host.strip().lower()
+    path = "/"
+    expires: int | None = None
+    secure = False
+    http_only = False
+    is_deleted = cval == ""
+    now_ts = time.time()
+
+    max_age_set = False
+    for attr in segments[1:]:
+        if "=" in attr:
+            k, v = attr.split("=", 1)
+            kl = k.strip().lower()
+            vl = v.strip()
+            if kl == "domain" and vl:
+                d_norm = vl.lower()
+                domain = d_norm if d_norm.startswith(".") else f".{d_norm}"
+            elif kl == "path" and vl:
+                path = vl
+            elif kl == "max-age":
+                try:
+                    max_age_val = int(vl)
+                    max_age_set = True
+                    if max_age_val <= 0:
+                        is_deleted = True
+                        expires = 0
+                    else:
+                        expires = int(now_ts) + max_age_val
+                except ValueError:
+                    pass
+            elif kl == "expires" and not max_age_set:
+                try:
+                    dt_val = email.utils.parsedate_to_datetime(vl)
+                    if dt_val.tzinfo is None or dt_val.tzinfo.utcoffset(dt_val) is None:
+                        dt_val = dt_val.replace(tzinfo=dt.timezone.utc)
+                    exp_ts = int(dt_val.timestamp())
+                    expires = exp_ts
+                    if exp_ts <= now_ts:
+                        is_deleted = True
+                except Exception:  # nosec B110
+                    pass
+        else:
+            flag = attr.lower()
+            if flag == "secure":
+                secure = True
+            elif flag == "httponly":
+                http_only = True
+
+    record: dict[str, Any] = {
+        "name": cname,
+        "value": cval,
+        "domain": domain,
+        "path": path,
+        "expires": expires,
+        "secure": secure,
+        "http_only": http_only,
+    }
+    return record, is_deleted
+
+
+def _cookie_matches_url(
+    record: dict[str, Any], target_url: str, *, now_ts: float | None = None
+) -> bool:
+    """Return True if a cookie record is unexpired and matches the target URL's host and path."""
+    exp = record.get("expires")
+    current = now_ts if now_ts is not None else time.time()
+    if exp is not None and float(exp) <= current:
+        return False
+
+    parsed = urlparse(target_url)
+    host = (parsed.hostname or "").lower()
+    req_path = parsed.path or "/"
+
+    dom = str(record.get("domain") or "").strip().lower()
+    if dom:
+        if dom.startswith("."):
+            bare = dom[1:]
+            if host != bare and not host.endswith(dom):
+                return False
+        elif host != dom:
+            return False
+
+    cpath = str(record.get("path") or "/")
+    if (
+        cpath != "/"
+        and req_path != cpath
+        and not req_path.startswith(cpath.rstrip("/") + "/")
+    ):
+        return False
+
+    return True
+
+
+def serialize_cookie_records(
+    records: list[dict[str, Any]], *, now_ts: float | None = None
+) -> str:
+    """Serialize persistent, unexpired cookie records to compact JSON."""
+    current = now_ts if now_ts is not None else time.time()
+    kept: list[dict[str, Any]] = []
+    for rec in records:
+        name = str(rec.get("name") or "").strip()
+        value = str(rec.get("value") or "")
+        if not name or not value or _is_ephemeral_cookie(name):
+            continue
+        exp = rec.get("expires")
+        if exp is not None and float(exp) <= current:
+            continue
+        kept.append(
+            {
+                "name": name,
+                "value": value,
+                "domain": str(rec.get("domain") or "").strip().lower(),
+                "path": str(rec.get("path") or "/"),
+                "expires": int(exp) if exp is not None else None,
+                "secure": bool(rec.get("secure", False)),
+                "http_only": bool(rec.get("http_only", False)),
+            }
+        )
+    return json.dumps(kept, separators=(",", ":"), ensure_ascii=False)
+
+
+def deserialize_cookie_records(
+    raw: str | list[dict[str, Any]] | dict[str, str] | None,
+    *,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Parse cookie records from JSON string, list of cookie dicts, or flat name->value dict."""
+    if not raw:
+        return []
+    parsed: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+        except Exception as exc:
+            logger.warning("Ignoring malformed serialized web session cookies: %s", exc)
+            return []
+
+    current = now_ts if now_ts is not None else time.time()
+    records: list[dict[str, Any]] = []
+    if isinstance(parsed, dict):
+        for k, v in parsed.items():
+            name = str(k).strip()
+            val = str(v)
+            if name and val:
+                records.append(
+                    {
+                        "name": name,
+                        "value": val,
+                        "domain": "",
+                        "path": "/",
+                        "expires": None,
+                        "secure": True,
+                        "http_only": False,
+                    }
+                )
+        return records
+
+    if isinstance(parsed, list):
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            val = str(item.get("value") or "")
+            if not name or not val:
+                continue
+            exp = item.get("expires")
+            if exp is not None:
+                try:
+                    exp_int: int | None = int(exp)
+                except (TypeError, ValueError):
+                    exp_int = None
+            else:
+                exp_int = None
+            if exp_int is not None and exp_int <= current:
+                continue
+            records.append(
+                {
+                    "name": name,
+                    "value": val,
+                    "domain": str(item.get("domain") or "").strip().lower(),
+                    "path": str(item.get("path") or "/"),
+                    "expires": exp_int,
+                    "secure": bool(item.get("secure", False)),
+                    "http_only": bool(item.get("http_only", False)),
+                }
+            )
+    return records
+
+
+# --------------------------------------------------------------------------- #
+# Invoice Line-Item & Totals Helpers
+# --------------------------------------------------------------------------- #
+
+
+def _compute_invoice_item_prices(
+    unit_price: float,
+    vat_code: str,
+    *,
+    in_ex_vat: str = "EX",
+) -> tuple[float, float]:
+    """Return (prijsExcl, prijsIncl) rounded to 2 decimals for an invoice line item."""
+    vat_rate = _vat_rate_for_code(vat_code)
+    is_incl = str(in_ex_vat or "EX").upper() == "IN"
+    raw = float(unit_price)
+    if is_incl:
+        prijs_incl = round(raw, 2)
+        prijs_excl = round(raw / (1.0 + vat_rate), 2) if vat_rate else prijs_incl
+    else:
+        prijs_excl = round(raw, 2)
+        prijs_incl = round(raw * (1.0 + vat_rate), 2) if vat_rate else prijs_excl
+    return prijs_excl, prijs_incl
+
+
+def _sort_invoice_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort raw FactuurItem dicts deterministically by numeric volgorde."""
+
+    def _key(entry: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+        pos, item = entry
+        raw_volg = item.get("volgorde")
+        try:
+            volg = int(raw_volg) if raw_volg is not None else pos
+        except (TypeError, ValueError):
+            volg = pos
+        return (volg, pos)
+
+    return [item for _, item in sorted(enumerate(items), key=_key)]
+
+
+def _resolve_existing_invoice_item(
+    existing_items: list[dict[str, Any]],
+    *,
+    item_id: int | None = None,
+    index: int | None = None,
+    match_code: str | None = None,
+) -> dict[str, Any]:
+    """Locate an existing FactuurItem by ID, 0-based index, or unique item code."""
+    if item_id is not None:
+        target_id = int(item_id)
+        for item in existing_items:
+            if item.get("id") is not None and int(item["id"]) == target_id:
+                return item
+        raise WebSessionError(f"Invoice line item id={target_id} not found on invoice.")
+
+    if index is not None:
+        idx = int(index)
+        if idx < 0 or idx >= len(existing_items):
+            raise WebSessionError(
+                f"Invoice line item index={idx} out of range (0..{max(0, len(existing_items) - 1)})."
+            )
+        return existing_items[idx]
+
+    if match_code is not None and match_code.strip():
+        needle = match_code.strip().lower()
+        matches = [
+            item
+            for item in existing_items
+            if str(item.get("code") or "").strip().lower() == needle
+        ]
+        if not matches:
+            raise WebSessionError(
+                f"No invoice line item found with code='{match_code}'."
+            )
+        if len(matches) > 1:
+            raise WebSessionError(
+                f"Multiple invoice line items match code='{match_code}'; specify 'id' or 'index' instead."
+            )
+        return matches[0]
+
+    raise ValueError(
+        "Each item selector must specify 'id', 'index', 'match_code', or 'code'."
+    )
+
+
+def build_invoice_insert_item_payload(
+    item: dict[str, Any],
+    *,
+    invoice_id: int,
+    administratie_id: int | None = None,
+    in_ex_vat: str = "EX",
+    volgorde: int = 0,
+    temp_id: int = -1,
+    ledgers: list[dict[str, Any]] | None = None,
+    default_ledger_id: int | None = None,
+) -> dict[str, Any]:
+    """Construct a FactuurItem insert payload for PUT /v1/api/factuur/model."""
+    vat_code = str(item.get("vat_code") or item.get("btw") or "HOOG_VERK_21")
+    raw_qty = (
+        item["quantity"]
+        if item.get("quantity") is not None
+        else (item["aantal"] if item.get("aantal") is not None else 1.0)
+    )
+    quantity = float(raw_qty)
+    raw_unit_price = (
+        item["price_per_unit"]
+        if item.get("price_per_unit") is not None
+        else (
+            item["prijsIncl"]
+            if str(in_ex_vat or "EX").upper() == "IN"
+            and item.get("prijsIncl") is not None
+            else (item["prijsExcl"] if item.get("prijsExcl") is not None else 0.0)
+        )
+    )
+    prijs_excl, prijs_incl = _compute_invoice_item_prices(
+        float(raw_unit_price), vat_code, in_ex_vat=in_ex_vat
+    )
+
+    raw_ledger = item.get("ledger_id") or item.get("grootboekId")
+    if raw_ledger is not None:
+        ledger_id = resolve_revenue_ledger_id(
+            ledgers or [],
+            ledger_id=int(raw_ledger),
+            vat_code=vat_code,
+        )
+    elif ledgers:
+        ledger_id = resolve_revenue_ledger_id(ledgers, vat_code=vat_code)
+    elif default_ledger_id is not None:
+        ledger_id = int(default_ledger_id)
+    else:
+        raise WebSessionError(
+            "Could not resolve a default revenue ledger (grootboekId) for invoice line item."
+        )
+
+    resolved_volgorde = item.get("volgorde")
+    volg_str = str(resolved_volgorde if resolved_volgorde is not None else volgorde)
+
+    payload: dict[str, Any] = {
+        "id": int(temp_id),
+        "factuurId": int(invoice_id),
+        "aantal": quantity,
+        "omschrijving": str(item.get("description") or item.get("omschrijving") or ""),
+        "btw": vat_code,
+        "grootboekId": int(ledger_id),
+        "prijsExcl": prijs_excl,
+        "prijsIncl": prijs_incl,
+        "volgorde": volg_str,
+        "kortingIsPerc": bool(
+            item.get("discount_is_percentage", item.get("kortingIsPerc", True))
+        ),
+    }
+    if administratie_id is not None:
+        payload["administratieId"] = int(administratie_id)
+    if item.get("code") is not None:
+        payload["code"] = str(item["code"])[:50]
+    raw_product_id = item.get("product_id") or item.get("artikelId")
+    if raw_product_id is not None and int(raw_product_id) > 0:
+        payload["artikelId"] = int(raw_product_id)
+    raw_unit_id = item.get("unit_id") or item.get("eenheidId")
+    if raw_unit_id is not None and int(raw_unit_id) > 0:
+        payload["eenheidId"] = int(raw_unit_id)
+    raw_cc_id = (
+        item.get("cost_center_id")
+        if item.get("cost_center_id") is not None
+        else item.get("kostenplaatsId")
+    )
+    if raw_cc_id is not None and int(raw_cc_id) > 0:
+        payload["kostenplaatsId"] = int(raw_cc_id)
+    discount = (
+        item.get("discount")
+        if item.get("discount") is not None
+        else item.get("korting")
+    )
+    if discount is not None and float(discount) != 0.0:
+        payload["korting"] = float(discount)
+    return payload
+
+
+def apply_invoice_item_patch(
+    existing_item: dict[str, Any],
+    patch: dict[str, Any],
+    *,
+    in_ex_vat: str = "EX",
+    ledgers: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Apply partial updates to an existing FactuurItem dictionary, preserving untouched fields."""
+    patched = copy.deepcopy(existing_item)
+    if patch.get("description") is not None:
+        patched["omschrijving"] = str(patch["description"])
+    if patch.get("quantity") is not None:
+        patched["aantal"] = float(patch["quantity"])
+
+    new_vat = patch.get("vat_code")
+    if new_vat is not None:
+        patched["btw"] = str(new_vat)
+
+    if patch.get("ledger_id") is not None:
+        lid = int(patch["ledger_id"])
+        patched["grootboekId"] = resolve_revenue_ledger_id(
+            ledgers or [],
+            ledger_id=lid,
+            vat_code=str(patched.get("btw") or "HOOG_VERK_21"),
+        )
+
+    if patch.get("cost_center_id") is not None:
+        cc = int(patch["cost_center_id"])
+        patched["kostenplaatsId"] = cc if cc > 0 else None
+
+    if patch.get("unit_id") is not None:
+        uid = int(patch["unit_id"])
+        patched["eenheidId"] = uid if uid > 0 else None
+
+    if patch.get("product_id") is not None:
+        pid = int(patch["product_id"])
+        patched["artikelId"] = pid if pid > 0 else None
+
+    has_explicit_selector = (
+        patch.get("id") is not None
+        or patch.get("index") is not None
+        or bool(patch.get("match_code"))
+    )
+    if patch.get("code") is not None and has_explicit_selector:
+        patched["code"] = str(patch["code"])[:50]
+
+    if patch.get("discount") is not None:
+        dval = float(patch["discount"])
+        if dval == 0.0 and "korting" not in patched:
+            pass
+        else:
+            patched["korting"] = dval
+
+    if patch.get("discount_is_percentage") is not None:
+        patched["kortingIsPerc"] = bool(patch["discount_is_percentage"])
+
+    if patch.get("volgorde") is not None:
+        patched["volgorde"] = str(patch["volgorde"])
+
+    new_price = patch.get("price_per_unit")
+    if new_price is not None or new_vat is not None:
+        effective_vat = str(patched.get("btw") or "HOOG_VERK_21")
+        is_incl = str(in_ex_vat or "EX").upper() == "IN"
+        if new_price is not None:
+            leading_price = float(new_price)
+        elif is_incl:
+            leading_price = float(
+                patched.get("prijsIncl") or patched.get("prijsExcl") or 0.0
+            )
+        else:
+            leading_price = float(patched.get("prijsExcl") or 0.0)
+        pe, pi = _compute_invoice_item_prices(
+            leading_price, effective_vat, in_ex_vat=in_ex_vat
+        )
+        patched["prijsExcl"] = pe
+        patched["prijsIncl"] = pi
+        if "prijs" in patched:
+            patched["prijs"] = pi if is_incl else pe
+
+    return patched
+
+
+def recalculate_invoice_totals(
+    items: list[dict[str, Any]],
+    *,
+    in_ex_vat: str = "EX",
+) -> dict[str, float]:
+    """Recalculate bedragExcl, btwLaag, btwHoog, btwHoog21, and totaal from final line items."""
+    is_incl = str(in_ex_vat or "EX").upper() == "IN"
+    amounts_by_rate: dict[float, float] = {}
+
+    for item in items:
+        qty = float(item.get("aantal") or 0.0)
+        btw_code = str(item.get("btw") or "GEEN")
+        rate = _vat_rate_for_code(btw_code)
+        discount = float(item.get("korting") or 0.0)
+        is_perc = bool(item.get("kortingIsPerc", True))
+
+        if is_incl:
+            unit = float(item.get("prijsIncl") or item.get("prijsExcl") or 0.0)
+        else:
+            unit = float(item.get("prijsExcl") or 0.0)
+
+        line_gross = qty * unit
+        if discount != 0.0:
+            line_net = (
+                line_gross * (1.0 - discount / 100.0)
+                if is_perc
+                else line_gross - discount
+            )
+        else:
+            line_net = line_gross
+
+        amounts_by_rate[rate] = amounts_by_rate.get(rate, 0.0) + line_net
+
+    total_excl = 0.0
+    btw_laag = 0.0
+    btw_hoog = 0.0
+    btw_hoog_21 = 0.0
+    total_incl = 0.0
+
+    if is_incl:
+        total_incl = round(sum(amounts_by_rate.values()), 2)
+        for rate, bucket_incl in amounts_by_rate.items():
+            bucket_incl_r = round(bucket_incl, 2)
+            bucket_excl_r = (
+                round(bucket_incl_r / (1.0 + rate), 2) if rate else bucket_incl_r
+            )
+            bucket_vat = round(bucket_incl_r - bucket_excl_r, 2)
+            total_excl += bucket_excl_r
+            if 0.0 < rate < 0.15:
+                btw_laag += bucket_vat
+            elif rate >= 0.15:
+                btw_hoog_21 += bucket_vat
+        total_excl = round(total_excl, 2)
+    else:
+        total_excl = round(sum(amounts_by_rate.values()), 2)
+        for rate, bucket_excl in amounts_by_rate.items():
+            bucket_excl_r = round(bucket_excl, 2)
+            bucket_vat = round(bucket_excl_r * rate, 2)
+            if 0.0 < rate < 0.15:
+                btw_laag += bucket_vat
+            elif rate >= 0.15:
+                btw_hoog_21 += bucket_vat
+        total_incl = round(total_excl + btw_laag + btw_hoog + btw_hoog_21, 2)
+
+    return {
+        "bedragExcl": round(total_excl, 2),
+        "btwLaag": round(btw_laag, 2),
+        "btwHoog": round(btw_hoog, 2),
+        "btwHoog21": round(btw_hoog_21, 2),
+        "totaal": round(total_incl, 2),
+    }
+
+
+def plan_invoice_items_diff(
+    existing_raw_items: list[dict[str, Any]],
+    *,
+    invoice_id: int,
+    administratie_id: int | None,
+    in_ex_vat: str,
+    ledgers: list[dict[str, Any]] | None = None,
+    items: list[dict[str, Any]] | None = None,
+    replace_items: bool = True,
+    add_items: list[dict[str, Any]] | None = None,
+    update_items: list[dict[str, Any]] | None = None,
+    delete_item_ids: list[int] | None = None,
+    delete_item_codes: list[str] | None = None,
+    delete_item_indices: list[int] | None = None,
+) -> tuple[dict[str, list[Any]], list[dict[str, Any]]]:
+    """Compute (factuurItems diff payload, final ordered item list) for PUT /v1/api/factuur/model."""
+    if items is not None and any(
+        x is not None
+        for x in (
+            add_items,
+            update_items,
+            delete_item_ids,
+            delete_item_codes,
+            delete_item_indices,
+        )
+    ):
+        raise ValueError(
+            "Cannot combine 'items' with granular 'add_items', 'update_items', or 'delete_item_*' parameters."
+        )
+
+    sorted_existing = _sort_invoice_items(existing_raw_items)
+    resolved_admin_id = administratie_id
+    if resolved_admin_id is None:
+        for ex in sorted_existing:
+            if ex.get("administratieId") is not None:
+                resolved_admin_id = int(ex["administratieId"])
+                break
+    default_ledger_id: int | None = None
+    for ex in sorted_existing:
+        if ex.get("grootboekId") is not None:
+            default_ledger_id = int(ex["grootboekId"])
+            break
+
+    insert_list: list[dict[str, Any]] = []
+    update_by_id: dict[int, dict[str, Any]] = {}
+    delete_ids: list[int] = []
+    next_temp_id = -1
+
+    if items is not None:
+        if replace_items:
+            if not items:
+                raise ValueError("Invoice must retain at least one line item.")
+            delete_ids = [
+                int(ex["id"]) for ex in sorted_existing if ex.get("id") is not None
+            ]
+            surviving_items: list[dict[str, Any]] = []
+            start_volgorde = 0
+        else:
+            surviving_items = [copy.deepcopy(ex) for ex in sorted_existing]
+            start_volgorde = (
+                max(
+                    (int(ex.get("volgorde") or 0) for ex in surviving_items), default=-1
+                )
+                + 1
+            )
+
+        for idx, new_spec in enumerate(items):
+            insert_list.append(
+                build_invoice_insert_item_payload(
+                    new_spec,
+                    invoice_id=invoice_id,
+                    administratie_id=resolved_admin_id,
+                    in_ex_vat=in_ex_vat,
+                    volgorde=start_volgorde + idx,
+                    temp_id=next_temp_id,
+                    ledgers=ledgers,
+                    default_ledger_id=default_ledger_id,
+                )
+            )
+            next_temp_id -= 1
+
+        final_items = surviving_items + insert_list
+        return (
+            {
+                "insert": insert_list,
+                "update": [],
+                "delete": delete_ids,
+            },
+            final_items,
+        )
+
+    # Granular delete resolution -> strictly list[int]
+    delete_id_set: set[int] = set()
+    for raw_id in delete_item_ids or []:
+        matched = _resolve_existing_invoice_item(sorted_existing, item_id=int(raw_id))
+        mid = int(matched["id"])
+        if mid not in delete_id_set:
+            delete_id_set.add(mid)
+            delete_ids.append(mid)
+
+    for raw_idx in delete_item_indices or []:
+        matched = _resolve_existing_invoice_item(sorted_existing, index=int(raw_idx))
+        mid = int(matched["id"])
+        if mid not in delete_id_set:
+            delete_id_set.add(mid)
+            delete_ids.append(mid)
+
+    for raw_code in delete_item_codes or []:
+        matched = _resolve_existing_invoice_item(
+            sorted_existing, match_code=str(raw_code)
+        )
+        mid = int(matched["id"])
+        if mid not in delete_id_set:
+            delete_id_set.add(mid)
+            delete_ids.append(mid)
+
+    # Granular patch updates
+    for patch in update_items or []:
+        target = _resolve_existing_invoice_item(
+            sorted_existing,
+            item_id=patch.get("id"),
+            index=patch.get("index"),
+            match_code=patch.get("match_code")
+            or (
+                patch.get("code")
+                if patch.get("id") is None and patch.get("index") is None
+                else None
+            ),
+        )
+        tid = int(target["id"])
+        if tid in delete_id_set:
+            raise ValueError(
+                f"Invoice line item id={tid} cannot be both updated and deleted in the same call."
+            )
+        if tid in update_by_id:
+            raise ValueError(
+                f"Duplicate update_items entry targeting invoice line item id={tid}."
+            )
+        update_by_id[tid] = apply_invoice_item_patch(
+            target,
+            patch,
+            in_ex_vat=in_ex_vat,
+            ledgers=ledgers,
+        )
+
+    surviving_existing: list[dict[str, Any]] = []
+    for ex in sorted_existing:
+        eid = int(ex["id"])
+        if eid in delete_id_set:
+            continue
+        surviving_existing.append(
+            update_by_id[eid] if eid in update_by_id else copy.deepcopy(ex)
+        )
+
+    # Re-sequence surviving volgorde cleanly when deletions occurred so ordering stays contiguous
+    if delete_ids:
+        for seq_idx, item_obj in enumerate(surviving_existing):
+            new_volg = str(seq_idx)
+            if str(item_obj.get("volgorde") or "") != new_volg:
+                item_obj["volgorde"] = new_volg
+                eid = int(item_obj["id"])
+                update_by_id[eid] = item_obj
+
+    start_volgorde = (
+        max((int(ex.get("volgorde") or 0) for ex in surviving_existing), default=-1) + 1
+        if not delete_ids
+        else len(surviving_existing)
+    )
+    for idx, new_spec in enumerate(add_items or []):
+        insert_list.append(
+            build_invoice_insert_item_payload(
+                new_spec,
+                invoice_id=invoice_id,
+                administratie_id=resolved_admin_id,
+                in_ex_vat=in_ex_vat,
+                volgorde=start_volgorde + idx,
+                temp_id=next_temp_id,
+                ledgers=ledgers,
+                default_ledger_id=default_ledger_id,
+            )
+        )
+        next_temp_id -= 1
+
+    final_items = surviving_existing + insert_list
+    if not final_items:
+        raise ValueError("Invoice must retain at least one line item.")
+
+    ordered_updates = [
+        update_by_id[int(ex["id"])]
+        for ex in sorted_existing
+        if int(ex["id"]) in update_by_id and int(ex["id"]) not in delete_id_set
+    ]
+    return (
+        {
+            "insert": insert_list,
+            "update": ordered_updates,
+            "delete": delete_ids,
+        },
+        final_items,
+    )
+
+
 class _SyncAutoAuthClient:
     """Thin sync wrapper around httpx.Client that auto-authenticates on SessionExpiredError."""
 
@@ -594,14 +1378,14 @@ class _SyncAutoAuthClient:
     def _call(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         if not self._owner.auth_token and self._owner.has_login_credentials():
             self._owner.login(persist_to_keyring=self._owner.persist_to_keyring)
-        kwargs["headers"] = self._owner._get_headers()
+        kwargs["headers"] = self._owner._get_headers(target_url=url)
         resp = getattr(self._inner, method)(url, **kwargs)
         if (
             self._owner._is_session_expired_response(resp)
             and self._owner.has_login_credentials()
         ):
             self._owner.login(persist_to_keyring=self._owner.persist_to_keyring)
-            kwargs["headers"] = self._owner._get_headers()
+            kwargs["headers"] = self._owner._get_headers(target_url=url)
             resp = getattr(self._inner, method)(url, **kwargs)
         return resp
 
@@ -647,7 +1431,7 @@ class _AsyncAutoAuthClient:
             await self._owner.async_login(
                 persist_to_keyring=self._owner.persist_to_keyring
             )
-        kwargs["headers"] = self._owner._get_headers()
+        kwargs["headers"] = self._owner._get_headers(target_url=url)
         resp = await getattr(self._inner, method)(url, **kwargs)
         if (
             self._owner._is_session_expired_response(resp)
@@ -656,7 +1440,7 @@ class _AsyncAutoAuthClient:
             await self._owner.async_login(
                 persist_to_keyring=self._owner.persist_to_keyring
             )
-            kwargs["headers"] = self._owner._get_headers()
+            kwargs["headers"] = self._owner._get_headers(target_url=url)
             resp = await getattr(self._inner, method)(url, **kwargs)
         return resp
 
@@ -693,7 +1477,7 @@ class WebSessionClient:
         imap_server: str | None = None,
         imap_username: str | None = None,
         imap_password: str | None = None,
-        cookies: dict[str, str] | None = None,
+        cookies: dict[str, str] | list[dict[str, Any]] | str | None = None,
     ) -> None:
         import os
 
@@ -723,7 +1507,167 @@ class WebSessionClient:
         self.imap_server = imap_server
         self.imap_username = imap_username
         self.imap_password = imap_password
-        self.cookies: dict[str, str] = dict(cookies or {})
+        self._cookie_records: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.cookies: dict[str, str] = {}
+        self._last_persisted_cookies_json: str = ""
+        if cookies:
+            self.set_cookies(cookies)
+
+    def set_cookies(
+        self,
+        cookies: dict[str, str] | list[dict[str, Any]] | str | None,
+    ) -> None:
+        """Load structured or flat cookies into the domain-aware cookie jar."""
+        records = deserialize_cookie_records(cookies)
+        for rec in records:
+            key = _cookie_record_key(rec["name"], rec["domain"], rec["path"])
+            self._cookie_records[key] = rec
+            self.cookies[rec["name"]] = rec["value"]
+
+    def export_cookies_json(self) -> str:
+        """Serialize persistent unexpired cookies to compact JSON."""
+        return serialize_cookie_records(self._all_cookie_records())
+
+    def _all_cookie_records(self) -> list[dict[str, Any]]:
+        """Combine structured cookie records with any manually added flat self.cookies entries."""
+        records = list(self._cookie_records.values())
+        known_names = {rec["name"] for rec in records}
+        for k, v in self.cookies.items():
+            if k and v and k not in known_names:
+                records.append(
+                    {
+                        "name": k,
+                        "value": v,
+                        "domain": "",
+                        "path": "/",
+                        "expires": None,
+                        "secure": True,
+                        "http_only": False,
+                    }
+                )
+        return records
+
+    def _rebuild_flat_cookies(self) -> None:
+        """Refresh flat self.cookies dictionary from active domain-aware cookie records."""
+        now_ts = time.time()
+        flat: dict[str, str] = {}
+        expired_keys: list[tuple[str, str, str]] = []
+        for key, rec in self._cookie_records.items():
+            exp = rec.get("expires")
+            if exp is not None and float(exp) <= now_ts:
+                expired_keys.append(key)
+                continue
+            flat[rec["name"]] = rec["value"]
+        for key in expired_keys:
+            self._cookie_records.pop(key, None)
+        self.cookies = flat
+
+    def _build_httpx_cookies(self) -> httpx.Cookies:
+        """Build an httpx.Cookies jar populated with all unexpired domain-scoped cookies."""
+        jar = httpx.Cookies()
+        self._populate_httpx_cookies(jar)
+        return jar
+
+    def _populate_httpx_cookies(self, jar: httpx.Cookies) -> None:
+        """Populate an existing httpx.Cookies jar with all active cookie records."""
+        now_ts = time.time()
+        for rec in self._all_cookie_records():
+            name = rec["name"]
+            if name == "auth-token":
+                continue
+            exp = rec.get("expires")
+            if exp is not None and float(exp) <= now_ts:
+                continue
+            domain = str(rec.get("domain") or "").strip().lower()
+            path = str(rec.get("path") or "/")
+            cookie_obj = http.cookiejar.Cookie(
+                version=0,
+                name=name,
+                value=rec["value"],
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=bool(domain),
+                domain_initial_dot=domain.startswith("."),
+                path=path,
+                path_specified=True,
+                secure=bool(rec.get("secure", False)),
+                expires=int(exp) if exp is not None else None,
+                discard=exp is None,
+                comment=None,
+                comment_url=None,
+                rest={"HttpOnly": ""} if rec.get("http_only") else {},
+                rfc2109=False,
+            )
+            jar.jar.set_cookie(cookie_obj)
+
+    def _sync_from_httpx_cookies(self, jar: httpx.Cookies) -> None:
+        """Synchronize cookies captured by an httpx.Cookies jar back into self._cookie_records."""
+        now_ts = time.time()
+        for c in jar.jar:
+            if not c.name:
+                continue
+            if c.expires is not None and c.expires <= now_ts:
+                key = _cookie_record_key(c.name, c.domain or "", c.path or "/")
+                self._cookie_records.pop(key, None)
+                continue
+            if not c.value:
+                continue
+            domain = (c.domain or "").strip().lower()
+            if c.domain_initial_dot and domain and not domain.startswith("."):
+                domain = f".{domain}"
+            path = c.path or "/"
+            rec: dict[str, Any] = {
+                "name": c.name,
+                "value": c.value,
+                "domain": domain,
+                "path": path,
+                "expires": int(c.expires) if c.expires is not None else None,
+                "secure": bool(c.secure),
+                "http_only": "HttpOnly" in getattr(c, "_rest", {}),
+            }
+            self._cookie_records[_cookie_record_key(c.name, domain, path)] = rec
+        self._rebuild_flat_cookies()
+
+    def _get_cookie_for_url(self, name: str, target_url: str) -> str:
+        """Resolve the most specific unexpired cookie value matching name and target_url."""
+        now_ts = time.time()
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        for rec in self._all_cookie_records():
+            if rec["name"] != name:
+                continue
+            if _cookie_matches_url(rec, target_url, now_ts=now_ts):
+                dom = str(rec.get("domain") or "")
+                specificity = (
+                    2 if (dom and not dom.startswith(".")) else (1 if dom else 0)
+                )
+                candidates.append((specificity, rec))
+        if not candidates:
+            return ""
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return str(candidates[0][1]["value"])
+
+    def _persist_cookies(self, *, persist_to_keyring: bool | None = None) -> None:
+        """Persist non-ephemeral cookies to OS Keyring when persistence is enabled."""
+        should_persist = (
+            self.persist_to_keyring
+            if persist_to_keyring is None
+            else bool(persist_to_keyring)
+        )
+        if not should_persist:
+            return
+        serialized = self.export_cookies_json()
+        if serialized == "[]" or serialized == self._last_persisted_cookies_json:
+            return
+        try:
+            from eboekhouden_mcp.config import set_keyring_secret
+
+            set_keyring_secret(
+                self.keyring_service_name, "web_session_cookies", serialized
+            )
+            self._last_persisted_cookies_json = serialized
+        except Exception:  # nosec B110
+            pass
 
     def set_token(self, token: str) -> None:
         """Update the web session auth token."""
@@ -847,7 +1791,9 @@ class WebSessionClient:
     def _parse_login_response(
         self, response: httpx.Response, *, persist_to_keyring: bool
     ) -> str:
-        self._update_cookies_from_response(response)
+        self._update_cookies_from_response(
+            response, persist_to_keyring=persist_to_keyring
+        )
         cookie_or_json_token = self._extract_auth_token_from_response(response)
         if cookie_or_json_token:
             return self._persist_token(
@@ -1022,6 +1968,59 @@ class WebSessionClient:
 
         raise WebSessionError(f"Failed to parse login response JSON: {body[:200]}")
 
+    def _prepare_v1_login_request(
+        self,
+        client_cookies: Any,
+        v1_url: str,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Prepare GET and POST headers for /bh/inloggen.asp while preserving domain cookies."""
+        ua = self._get_headers(target_url=v1_url)["user-agent"]
+        get_headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "User-Agent": ua,
+        }
+        post_headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": v1_url,
+            "User-Agent": ua,
+        }
+        if isinstance(client_cookies, httpx.Cookies):
+            self._populate_httpx_cookies(client_cookies)
+        else:
+            cookie_hdr = self._get_headers(target_url=v1_url).get("Cookie")
+            if cookie_hdr:
+                get_headers["Cookie"] = cookie_hdr
+                post_headers["Cookie"] = cookie_hdr
+        return get_headers, post_headers
+
+    def _build_v1_login_form_data(
+        self,
+        get_resp: httpx.Response,
+        v1_url: str,
+        username: str,
+        password: str,
+        two_factor_code: str,
+    ) -> dict[str, str]:
+        """Build classic V1 POST form payload with txtFormCheck and host-scoped SRVRID."""
+        form_check, srvrid = self._extract_v1_login_fields(get_resp.text, get_resp)
+        resolved_srvrid = (
+            srvrid
+            or self._get_cookie_for_url("SRVRID", v1_url)
+            or self.cookies.get("SRVRID", "")
+        )
+        form_data = {
+            "txtEmail": username,
+            "txtWachtwoord": password,
+            "submit1": "Inloggen",
+            "txtFormCheck": form_check,
+            "FP": "2557579786",
+            "XSRVX": resolved_srvrid,
+        }
+        if two_factor_code:
+            form_data["txt2FA"] = two_factor_code
+            form_data["txtCode"] = two_factor_code
+        return form_data
+
     def _login_via_v1_session(
         self,
         client: httpx.Client,
@@ -1033,36 +2032,27 @@ class WebSessionClient:
     ) -> str:
         """Authenticate via classic V1 hybrid login (GET + POST /bh/inloggen.asp) to mint auth-token JWT."""
         v1_url = self._v1_login_url()
-        get_resp = client.get(
-            v1_url,
-            headers={
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "User-Agent": self._get_headers()["user-agent"],
-            },
+        get_headers, post_headers = self._prepare_v1_login_request(
+            getattr(client, "cookies", None), v1_url
         )
-        self._update_cookies_from_response(get_resp)
-        form_check, srvrid = self._extract_v1_login_fields(get_resp.text, get_resp)
-        form_data = {
-            "txtEmail": username,
-            "txtWachtwoord": password,
-            "submit1": "Inloggen",
-            "txtFormCheck": form_check,
-            "FP": "2557579786",
-            "XSRVX": srvrid or self.cookies.get("SRVRID", ""),
-        }
-        if two_factor_code:
-            form_data["txt2FA"] = two_factor_code
-            form_data["txtCode"] = two_factor_code
+        get_resp = client.get(v1_url, headers=get_headers)
+        if isinstance(getattr(client, "cookies", None), httpx.Cookies):
+            self._sync_from_httpx_cookies(client.cookies)
+        self._update_cookies_from_response(get_resp, persist_to_keyring=False)
+        form_data = self._build_v1_login_form_data(
+            get_resp, v1_url, username, password, two_factor_code
+        )
+        if not isinstance(getattr(client, "cookies", None), httpx.Cookies):
+            cookie_hdr = self._get_headers(target_url=v1_url).get("Cookie")
+            if cookie_hdr:
+                post_headers["Cookie"] = cookie_hdr
         post_resp = client.post(
             f"{v1_url}?LOGIN=1",
             data=form_data,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Referer": v1_url,
-                "User-Agent": self._get_headers()["user-agent"],
-            },
+            headers=post_headers,
         )
-        self._update_cookies_from_response(post_resp)
+        if isinstance(getattr(client, "cookies", None), httpx.Cookies):
+            self._sync_from_httpx_cookies(client.cookies)
         return self._parse_login_response(
             post_resp, persist_to_keyring=persist_to_keyring
         )
@@ -1078,36 +2068,27 @@ class WebSessionClient:
     ) -> str:
         """Async version of classic V1 hybrid login (GET + POST /bh/inloggen.asp)."""
         v1_url = self._v1_login_url()
-        get_resp = await client.get(
-            v1_url,
-            headers={
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "User-Agent": self._get_headers()["user-agent"],
-            },
+        get_headers, post_headers = self._prepare_v1_login_request(
+            getattr(client, "cookies", None), v1_url
         )
-        self._update_cookies_from_response(get_resp)
-        form_check, srvrid = self._extract_v1_login_fields(get_resp.text, get_resp)
-        form_data = {
-            "txtEmail": username,
-            "txtWachtwoord": password,
-            "submit1": "Inloggen",
-            "txtFormCheck": form_check,
-            "FP": "2557579786",
-            "XSRVX": srvrid or self.cookies.get("SRVRID", ""),
-        }
-        if two_factor_code:
-            form_data["txt2FA"] = two_factor_code
-            form_data["txtCode"] = two_factor_code
+        get_resp = await client.get(v1_url, headers=get_headers)
+        if isinstance(getattr(client, "cookies", None), httpx.Cookies):
+            self._sync_from_httpx_cookies(client.cookies)
+        self._update_cookies_from_response(get_resp, persist_to_keyring=False)
+        form_data = self._build_v1_login_form_data(
+            get_resp, v1_url, username, password, two_factor_code
+        )
+        if not isinstance(getattr(client, "cookies", None), httpx.Cookies):
+            cookie_hdr = self._get_headers(target_url=v1_url).get("Cookie")
+            if cookie_hdr:
+                post_headers["Cookie"] = cookie_hdr
         post_resp = await client.post(
             f"{v1_url}?LOGIN=1",
             data=form_data,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Referer": v1_url,
-                "User-Agent": self._get_headers()["user-agent"],
-            },
+            headers=post_headers,
         )
-        self._update_cookies_from_response(post_resp)
+        if isinstance(getattr(client, "cookies", None), httpx.Cookies):
+            self._sync_from_httpx_cookies(client.cookies)
         return self._parse_login_response(
             post_resp, persist_to_keyring=persist_to_keyring
         )
@@ -1131,12 +2112,16 @@ class WebSessionClient:
         url = f"{self.base_url}/v1/api/auth/login"
         headers = {
             k: v
-            for k, v in self._get_headers().items()
+            for k, v in self._get_headers(target_url=url).items()
             if k not in ("Authorization", "Cookie")
         }
         try:
             if self._http is not None:
+                if isinstance(getattr(self._http, "cookies", None), httpx.Cookies):
+                    self._populate_httpx_cookies(self._http.cookies)
                 resp = self._http.post(url, json=payload, headers=headers)
+                if isinstance(getattr(self._http, "cookies", None), httpx.Cookies):
+                    self._sync_from_httpx_cookies(self._http.cookies)
                 if resp.status_code >= 500:
                     return self._login_via_v1_session(
                         self._http,
@@ -1150,6 +2135,7 @@ class WebSessionClient:
                 )
 
             with httpx.Client(
+                cookies=self._build_httpx_cookies(),
                 follow_redirects=True,
                 timeout=self.timeout,
                 proxy=self.proxy,
@@ -1188,12 +2174,11 @@ class WebSessionClient:
                 code_or_url,
             )
             wl_result = self.whitelist_ip(code_or_url)
-            if self.auth_token:
-                return self.auth_token
             if wl_result.get("auth_token"):
                 return self._persist_token(
                     str(wl_result["auth_token"]), persist_to_keyring=should_persist
                 )
+            self.auth_token = ""  # nosec B105
             return self.login(
                 payload["username"],
                 payload["password"],
@@ -1221,12 +2206,20 @@ class WebSessionClient:
         url = f"{self.base_url}/v1/api/auth/login"
         headers = {
             k: v
-            for k, v in self._get_headers().items()
+            for k, v in self._get_headers(target_url=url).items()
             if k not in ("Authorization", "Cookie")
         }
         try:
             if self._async_http is not None:
+                if isinstance(
+                    getattr(self._async_http, "cookies", None), httpx.Cookies
+                ):
+                    self._populate_httpx_cookies(self._async_http.cookies)
                 resp = await self._async_http.post(url, json=payload, headers=headers)
+                if isinstance(
+                    getattr(self._async_http, "cookies", None), httpx.Cookies
+                ):
+                    self._sync_from_httpx_cookies(self._async_http.cookies)
                 if resp.status_code >= 500:
                     return await self._async_login_via_v1_session(
                         self._async_http,
@@ -1240,6 +2233,7 @@ class WebSessionClient:
                 )
 
             async with httpx.AsyncClient(
+                cookies=self._build_httpx_cookies(),
                 follow_redirects=True,
                 timeout=self.timeout,
                 proxy=self.proxy,
@@ -1278,12 +2272,11 @@ class WebSessionClient:
                 code_or_url,
             )
             wl_result = await self.async_whitelist_ip(code_or_url)
-            if self.auth_token:
-                return self.auth_token
             if wl_result.get("auth_token"):
                 return self._persist_token(
                     str(wl_result["auth_token"]), persist_to_keyring=should_persist
                 )
+            self.auth_token = ""  # nosec B105
             return await self.async_login(
                 payload["username"],
                 payload["password"],
@@ -1303,69 +2296,78 @@ class WebSessionClient:
             return m.group(1).strip()
         return raw.strip("'\"")
 
-    def _update_cookies_from_response(self, response: httpx.Response) -> None:
-        """Extract cookies from response and Set-Cookie headers into client's cookie jar."""
+    def _update_cookies_from_response(
+        self,
+        response: httpx.Response,
+        *,
+        persist_to_keyring: bool | None = None,
+    ) -> None:
+        """Extract cookies from response and Set-Cookie headers into domain-aware jar."""
+        default_host = (urlparse(self.base_url).hostname or "").strip().lower()
         all_resps = list(getattr(response, "history", []) or []) + [response]
         for r in all_resps:
             try:
+                req = r.request
+            except RuntimeError:
+                req = None
+            req_host = (
+                (urlparse(str(req.url)).hostname or default_host).strip().lower()
+                if req is not None
+                else default_host
+            )
+            parsed_names: set[str] = set()
+            for sc in r.headers.get_list("set-cookie"):
+                rec, is_deleted = _parse_set_cookie_header(sc, request_host=req_host)
+                if rec is None:
+                    continue
+                parsed_names.add(rec["name"])
+                key = _cookie_record_key(rec["name"], rec["domain"], rec["path"])
+                if is_deleted:
+                    self._cookie_records.pop(key, None)
+                    # Also remove any unscoped legacy record for the same name
+                    self._cookie_records.pop(
+                        _cookie_record_key(rec["name"], "", "/"), None
+                    )
+                else:
+                    self._cookie_records[key] = rec
+            try:
                 for k, v in r.cookies.items():
-                    if k and v:
-                        self.cookies[k] = v
+                    if k and v and k not in parsed_names:
+                        rec = {
+                            "name": k,
+                            "value": v,
+                            "domain": req_host,
+                            "path": "/",
+                            "expires": None,
+                            "secure": True,
+                            "http_only": False,
+                        }
+                        self._cookie_records[_cookie_record_key(k, req_host, "/")] = rec
             except Exception:  # nosec B110
                 pass
-            for sc in r.headers.get_list("set-cookie"):
-                parts = sc.split(";")[0].split("=", 1)
-                if len(parts) == 2:
-                    cname = parts[0].strip()
-                    cval = parts[1].strip()
-                    if cname and cval:
-                        self.cookies[cname] = cval
 
-    def _handle_whitelist_response(
-        self, response: httpx.Response, code: str
-    ) -> dict[str, Any]:
-        """Parse response from POST /v1/api/loginwhitelist/whitelist."""
-        self._update_cookies_from_response(response)
+        self._rebuild_flat_cookies()
+        self._persist_cookies(persist_to_keyring=persist_to_keyring)
+
+    @staticmethod
+    def _parse_whitelist_body(response: httpx.Response, code: str) -> dict[str, Any]:
+        """Validate response status and message from POST /v1/api/loginwhitelist/whitelist."""
         body = response.text.strip().strip('"')
         if response.status_code in (200, 201):
             if "Success" in body:
-                result: dict[str, Any] = {
+                return {
                     "success": True,
                     "status": "Success",
                     "code": code,
                     "message": "Bedankt voor de bevestiging. Vanaf nu kun je inloggen vanaf dit IP-adres.",
                 }
-                if self.has_login_credentials():
-                    try:
-                        fresh_token = self.login(
-                            persist_to_keyring=self.persist_to_keyring,
-                            auto_whitelist=False,
-                        )
-                        result["auto_login"] = True
-                        result["auth_token"] = fresh_token
-                    except Exception as exc:
-                        logger.warning("Auto-login after IP whitelist failed: %s", exc)
-                        result["auto_login"] = False
-                return result
             if "Already whitelisted" in body:
-                result = {
+                return {
                     "success": True,
                     "status": "Already whitelisted",
                     "code": code,
                     "message": "Je IP-adres is al toegevoegd aan de whitelist.",
                 }
-                if self.has_login_credentials():
-                    try:
-                        fresh_token = self.login(
-                            persist_to_keyring=self.persist_to_keyring,
-                            auto_whitelist=False,
-                        )
-                        result["auto_login"] = True
-                        result["auth_token"] = fresh_token
-                    except Exception as exc:
-                        logger.warning("Auto-login after IP whitelist failed: %s", exc)
-                        result["auto_login"] = False
-                return result
             if "Code invalid" in body or "invalid" in body.lower():
                 raise WebSessionError(
                     "The IP verification code is invalid or has expired. "
@@ -1376,20 +2378,72 @@ class WebSessionClient:
             f"IP whitelist request failed (HTTP {response.status_code}): {body[:200]}"
         )
 
+    def _handle_whitelist_response(
+        self, response: httpx.Response, code: str
+    ) -> dict[str, Any]:
+        """Parse response from POST /v1/api/loginwhitelist/whitelist and auto-login."""
+        self._update_cookies_from_response(
+            response, persist_to_keyring=self.persist_to_keyring
+        )
+        result = self._parse_whitelist_body(response, code)
+        if self.has_login_credentials():
+            try:
+                fresh_token = self.login(
+                    persist_to_keyring=self.persist_to_keyring,
+                    auto_whitelist=False,
+                )
+                result["auto_login"] = True
+                result["auth_token"] = fresh_token
+            except Exception as exc:
+                logger.warning("Auto-login after IP whitelist failed: %s", exc)
+                result["auto_login"] = False
+        return result
+
+    async def _async_handle_whitelist_response(
+        self, response: httpx.Response, code: str
+    ) -> dict[str, Any]:
+        """Async version of _handle_whitelist_response."""
+        self._update_cookies_from_response(
+            response, persist_to_keyring=self.persist_to_keyring
+        )
+        result = self._parse_whitelist_body(response, code)
+        if self.has_login_credentials():
+            try:
+                fresh_token = await self.async_login(
+                    persist_to_keyring=self.persist_to_keyring,
+                    auto_whitelist=False,
+                )
+                result["auto_login"] = True
+                result["auth_token"] = fresh_token
+            except Exception as exc:
+                logger.warning("Auto-login after IP whitelist failed: %s", exc)
+                result["auto_login"] = False
+        return result
+
     def whitelist_ip(self, code_or_url: str) -> dict[str, Any]:
         """Authorize the current IP address using the verification code or approval link sent by e-Boekhouden."""
         code = self._extract_whitelist_code(code_or_url)
         url = f"{self.base_url}/v1/api/loginwhitelist/whitelist"
         headers = {
             k: v
-            for k, v in self._get_headers().items()
+            for k, v in self._get_headers(target_url=url).items()
             if k not in ("Authorization", "Cookie")
         }
         if self._http is not None:
+            if isinstance(getattr(self._http, "cookies", None), httpx.Cookies):
+                self._populate_httpx_cookies(self._http.cookies)
             resp = self._http.post(url, params={"code": code}, headers=headers)
+            if isinstance(getattr(self._http, "cookies", None), httpx.Cookies):
+                self._sync_from_httpx_cookies(self._http.cookies)
             return self._handle_whitelist_response(resp, code)
-        with httpx.Client(timeout=self.timeout, proxy=self.proxy) as client:
+        with httpx.Client(
+            cookies=self._build_httpx_cookies(),
+            follow_redirects=True,
+            timeout=self.timeout,
+            proxy=self.proxy,
+        ) as client:
             resp = client.post(url, params={"code": code}, headers=headers)
+            self._sync_from_httpx_cookies(client.cookies)
             return self._handle_whitelist_response(resp, code)
 
     async def async_whitelist_ip(self, code_or_url: str) -> dict[str, Any]:
@@ -1398,19 +2452,29 @@ class WebSessionClient:
         url = f"{self.base_url}/v1/api/loginwhitelist/whitelist"
         headers = {
             k: v
-            for k, v in self._get_headers().items()
+            for k, v in self._get_headers(target_url=url).items()
             if k not in ("Authorization", "Cookie")
         }
         if self._async_http is not None:
+            if isinstance(getattr(self._async_http, "cookies", None), httpx.Cookies):
+                self._populate_httpx_cookies(self._async_http.cookies)
             resp = await self._async_http.post(
                 url, params={"code": code}, headers=headers
             )
-            return self._handle_whitelist_response(resp, code)
-        async with httpx.AsyncClient(timeout=self.timeout, proxy=self.proxy) as client:
+            if isinstance(getattr(self._async_http, "cookies", None), httpx.Cookies):
+                self._sync_from_httpx_cookies(self._async_http.cookies)
+            return await self._async_handle_whitelist_response(resp, code)
+        async with httpx.AsyncClient(
+            cookies=self._build_httpx_cookies(),
+            follow_redirects=True,
+            timeout=self.timeout,
+            proxy=self.proxy,
+        ) as client:
             resp = await client.post(url, params={"code": code}, headers=headers)
-            return self._handle_whitelist_response(resp, code)
+            self._sync_from_httpx_cookies(client.cookies)
+            return await self._async_handle_whitelist_response(resp, code)
 
-    def _get_headers(self) -> dict[str, str]:
+    def _get_headers(self, target_url: str | None = None) -> dict[str, str]:
         import sys
 
         if sys.platform == "darwin":
@@ -1433,13 +2497,38 @@ class WebSessionClient:
             "user-agent": ua,
         }
         cookie_parts: list[str] = []
+        emitted_names: set[str] = set()
         if self.auth_token:
             headers["Authorization"] = self.auth_token
             cookie_parts.append(f"auth-token={self.auth_token}")
+            emitted_names.add("auth-token")
+
+        resolved_url = target_url or self.base_url
+        now_ts = time.time()
+        matched_by_name: dict[str, tuple[int, str]] = {}
+        for rec in self._cookie_records.values():
+            cname = rec["name"]
+            if cname == "auth-token":
+                continue
+            if _cookie_matches_url(rec, resolved_url, now_ts=now_ts):
+                dom = str(rec.get("domain") or "")
+                spec = 2 if (dom and not dom.startswith(".")) else (1 if dom else 0)
+                prev = matched_by_name.get(cname)
+                if prev is None or spec >= prev[0]:
+                    matched_by_name[cname] = (spec, rec["value"])
+
+        for cname, (_, cval) in matched_by_name.items():
+            cookie_parts.append(f"{cname}={cval}")
+            emitted_names.add(cname)
 
         for k, v in self.cookies.items():
-            if k != "auth-token" and v:
-                cookie_parts.append(f"{k}={v}")
+            if k not in emitted_names and v:
+                has_scoped_record = any(
+                    rec["name"] == k for rec in self._cookie_records.values()
+                )
+                if not has_scoped_record:
+                    cookie_parts.append(f"{k}={v}")
+                    emitted_names.add(k)
 
         if cookie_parts:
             headers["Cookie"] = "; ".join(cookie_parts)
@@ -2316,6 +3405,209 @@ class WebSessionClient:
             if self._http is None:
                 client.close()
 
+    @staticmethod
+    def _extract_factuur_header(raw_data: Any) -> dict[str, Any]:
+        """Extract mutable factuur header dict from GET /v1/api/factuur/{id} response."""
+        return (
+            dict(raw_data["factuur"])
+            if isinstance(raw_data, dict) and "factuur" in raw_data
+            else dict(raw_data)
+        )
+
+    @staticmethod
+    def _apply_invoice_header_updates(
+        factuur_obj: dict[str, Any],
+        *,
+        reference: str | None = None,
+        invoice_text: str | None = None,
+        date: str | None = None,
+        payment_term_days: int | None = None,
+        template_id: int | None = None,
+        internal_note: str | None = None,
+        in_ex_vat: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply optional header-field mutations to a factuur dict."""
+        if reference is not None:
+            factuur_obj["kenmerk"] = str(reference)
+        if invoice_text is not None:
+            factuur_obj["factuurtekst"] = str(invoice_text)
+        if date is not None:
+            factuur_obj["datum"] = parse_eb_date_dict(date)
+        if payment_term_days is not None:
+            term_val = int(payment_term_days)
+            factuur_obj["betalingstermijn"] = term_val
+            if "termijn" in factuur_obj:
+                factuur_obj["termijn"] = term_val
+        if template_id is not None:
+            factuur_obj["sjabloonId"] = int(template_id)
+        if internal_note is not None:
+            factuur_obj["notitie"] = str(internal_note)
+        if in_ex_vat is not None:
+            factuur_obj["inEx"] = "IN" if str(in_ex_vat).upper() == "IN" else "EX"
+        return factuur_obj
+
+    @staticmethod
+    def _has_invoice_item_operations(
+        *,
+        items: list[dict[str, Any]] | None = None,
+        add_items: list[dict[str, Any]] | None = None,
+        update_items: list[dict[str, Any]] | None = None,
+        delete_item_ids: list[int] | None = None,
+        delete_item_codes: list[str] | None = None,
+        delete_item_indices: list[int] | None = None,
+    ) -> bool:
+        """Return True if any line-item edit arguments were supplied."""
+        return any(
+            x is not None
+            for x in (
+                items,
+                add_items,
+                update_items,
+                delete_item_ids,
+                delete_item_codes,
+                delete_item_indices,
+            )
+        )
+
+    @staticmethod
+    def _needs_invoice_ledger_lookup(
+        *,
+        items: list[dict[str, Any]] | None = None,
+        add_items: list[dict[str, Any]] | None = None,
+        update_items: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Return True if any inserted or updated invoice item requires ledger resolution."""
+        for it in list(items or []) + list(add_items or []):
+            raw_lid = it.get("ledger_id") or it.get("grootboekId")
+            if raw_lid is None or int(raw_lid) < 1_000_000:
+                return True
+        for patch in update_items or []:
+            raw_lid = patch.get("ledger_id")
+            if raw_lid is not None and int(raw_lid) < 1_000_000:
+                return True
+        return False
+
+    @staticmethod
+    def _finalize_invoice_update_payload(
+        factuur_obj: dict[str, Any],
+        existing_raw_items: list[dict[str, Any]],
+        *,
+        invoice_id: int,
+        ledgers: list[dict[str, Any]] | None,
+        items: list[dict[str, Any]] | None = None,
+        replace_items: bool = True,
+        add_items: list[dict[str, Any]] | None = None,
+        update_items: list[dict[str, Any]] | None = None,
+        delete_item_ids: list[int] | None = None,
+        delete_item_codes: list[str] | None = None,
+        delete_item_indices: list[int] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, float]]:
+        """Build PUT /v1/api/factuur/model payload with diffed items and recalculated VAT/totals."""
+        norm_in_ex = (
+            "IN" if str(factuur_obj.get("inEx") or "EX").upper() == "IN" else "EX"
+        )
+        admin_id_raw = factuur_obj.get("administratieId")
+        admin_id = int(admin_id_raw) if admin_id_raw is not None else None
+        factuur_items_diff, final_items = plan_invoice_items_diff(
+            existing_raw_items,
+            invoice_id=int(invoice_id),
+            administratie_id=admin_id,
+            in_ex_vat=norm_in_ex,
+            ledgers=ledgers,
+            items=items,
+            replace_items=replace_items,
+            add_items=add_items,
+            update_items=update_items,
+            delete_item_ids=delete_item_ids,
+            delete_item_codes=delete_item_codes,
+            delete_item_indices=delete_item_indices,
+        )
+        # Enforce strict API invariant: delete MUST always be list[int]
+        factuur_items_diff["delete"] = [int(x) for x in factuur_items_diff["delete"]]
+        totals = recalculate_invoice_totals(final_items, in_ex_vat=norm_in_ex)
+        factuur_obj.update(totals)
+        return (
+            {
+                "factuur": factuur_obj,
+                "factuurItems": factuur_items_diff,
+            },
+            final_items,
+            totals,
+        )
+
+    @staticmethod
+    def _build_invoice_update_response(
+        *,
+        invoice_id: int,
+        factuur_obj: dict[str, Any],
+        model_res: Any,
+        has_item_ops: bool,
+        factuur_items_diff: dict[str, list[Any]] | None = None,
+        final_items: list[dict[str, Any]] | None = None,
+        totals: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """Construct uniform response dictionary for sync and async update_invoice."""
+        result: dict[str, Any] = {
+            "success": True,
+            "invoice_id": int(invoice_id),
+            "reference": factuur_obj.get("kenmerk"),
+            "invoice_text": factuur_obj.get("factuurtekst"),
+            "response": model_res,
+        }
+        if has_item_ops and factuur_items_diff is not None and final_items is not None:
+            result["totals"] = totals or {}
+            result["item_changes"] = {
+                "inserted_count": len(factuur_items_diff["insert"]),
+                "updated_count": len(factuur_items_diff["update"]),
+                "deleted_item_ids": list(factuur_items_diff["delete"]),
+                "final_item_count": len(final_items),
+            }
+            result["items"] = final_items
+        return result
+
+    def get_invoice_items(self, invoice_id: int) -> list[dict[str, Any]]:
+        """Fetch raw FactuurItem line items via GET /v1/api/factuuritem/griditems?factid={invoice_id}."""
+        client = self._get_sync_client()
+        try:
+            url = (
+                f"{self.base_url}/v1/api/factuuritem/griditems?factid={int(invoice_id)}"
+            )
+            resp = client.get(url, headers=self._get_headers())
+            raw = self._check_response(resp)
+            return _sort_invoice_items(raw) if isinstance(raw, list) else []
+        finally:
+            if self._http is None:
+                client.close()
+
+    def get_invoice_model(self, invoice_id: int) -> dict[str, Any]:
+        """Fetch invoice header and raw FactuurItem line items with internal IDs."""
+        client = self._get_sync_client()
+        try:
+            hdrs = self._get_headers()
+            header_raw = self._check_response(
+                client.get(
+                    f"{self.base_url}/v1/api/factuur/{int(invoice_id)}", headers=hdrs
+                )
+            )
+            items_raw = self._check_response(
+                client.get(
+                    f"{self.base_url}/v1/api/factuuritem/griditems?factid={int(invoice_id)}",
+                    headers=hdrs,
+                )
+            )
+            factuur_obj = self._extract_factuur_header(header_raw)
+            items = (
+                _sort_invoice_items(items_raw) if isinstance(items_raw, list) else []
+            )
+            return {
+                "invoice_id": int(invoice_id),
+                "factuur": factuur_obj,
+                "items": items,
+            }
+        finally:
+            if self._http is None:
+                client.close()
+
     def update_invoice(
         self,
         invoice_id: int,
@@ -2326,8 +3618,24 @@ class WebSessionClient:
         payment_term_days: int | None = None,
         template_id: int | None = None,
         internal_note: str | None = None,
+        in_ex_vat: str | None = None,
+        items: list[dict[str, Any]] | None = None,
+        replace_items: bool = True,
+        add_items: list[dict[str, Any]] | None = None,
+        update_items: list[dict[str, Any]] | None = None,
+        delete_item_ids: list[int] | None = None,
+        delete_item_codes: list[str] | None = None,
+        delete_item_indices: list[int] | None = None,
     ) -> dict[str, Any]:
-        """Update invoice header fields via PUT /v1/api/factuur/model and trigger PDF regeneration."""
+        """Update invoice headers and/or line items via PUT /v1/api/factuur/model and regenerate PDF."""
+        has_item_ops = self._has_invoice_item_operations(
+            items=items,
+            add_items=add_items,
+            update_items=update_items,
+            delete_item_ids=delete_item_ids,
+            delete_item_codes=delete_item_codes,
+            delete_item_indices=delete_item_indices,
+        )
         client = self._get_sync_client()
         try:
             hdrs = self._get_headers()
@@ -2335,29 +3643,68 @@ class WebSessionClient:
             resp = client.get(get_url, headers=hdrs)
             raw_data = self._check_response(resp)
 
-            factuur_obj = (
-                dict(raw_data["factuur"])
-                if isinstance(raw_data, dict) and "factuur" in raw_data
-                else dict(raw_data)
+            factuur_obj = self._apply_invoice_header_updates(
+                self._extract_factuur_header(raw_data),
+                reference=reference,
+                invoice_text=invoice_text,
+                date=date,
+                payment_term_days=payment_term_days,
+                template_id=template_id,
+                internal_note=internal_note,
+                in_ex_vat=in_ex_vat,
             )
 
-            if reference is not None:
-                factuur_obj["kenmerk"] = str(reference)
-            if invoice_text is not None:
-                factuur_obj["factuurtekst"] = str(invoice_text)
-            if date is not None:
-                factuur_obj["datum"] = parse_eb_date_dict(date)
-            if payment_term_days is not None:
-                factuur_obj["betalingstermijn"] = int(payment_term_days)
-            if template_id is not None:
-                factuur_obj["sjabloonId"] = int(template_id)
-            if internal_note is not None:
-                factuur_obj["notitie"] = str(internal_note)
+            factuur_items_diff: dict[str, list[Any]] | None = None
+            final_items: list[dict[str, Any]] | None = None
+            totals: dict[str, float] | None = None
 
-            model_payload = {
-                "factuur": factuur_obj,
-                "factuurItems": {"insert": [], "update": [], "delete": []},
-            }
+            if has_item_ops:
+                grid_url = f"{self.base_url}/v1/api/factuuritem/griditems?factid={int(invoice_id)}"
+                grid_raw = self._check_response(client.get(grid_url, headers=hdrs))
+                existing_raw_items = grid_raw if isinstance(grid_raw, list) else []
+
+                ledgers: list[dict[str, Any]] = []
+                if self._needs_invoice_ledger_lookup(
+                    items=items, add_items=add_items, update_items=update_items
+                ):
+                    try:
+                        gbr_resp = self._check_response(
+                            client.get(
+                                f"{self.base_url}/v1/api/grootboekrekening/selectlist/actief/VWBAL",
+                                headers=hdrs,
+                            )
+                        )
+                        if isinstance(gbr_resp, list):
+                            ledgers = gbr_resp
+                    except WebSessionError:
+                        if not any(
+                            ex.get("grootboekId") is not None
+                            for ex in existing_raw_items
+                        ):
+                            raise
+
+                model_payload, final_items, totals = (
+                    self._finalize_invoice_update_payload(
+                        factuur_obj,
+                        existing_raw_items,
+                        invoice_id=int(invoice_id),
+                        ledgers=ledgers,
+                        items=items,
+                        replace_items=replace_items,
+                        add_items=add_items,
+                        update_items=update_items,
+                        delete_item_ids=delete_item_ids,
+                        delete_item_codes=delete_item_codes,
+                        delete_item_indices=delete_item_indices,
+                    )
+                )
+                factuur_items_diff = model_payload["factuurItems"]
+            else:
+                model_payload = {
+                    "factuur": factuur_obj,
+                    "factuurItems": {"insert": [], "update": [], "delete": []},
+                }
+
             put_url = f"{self.base_url}/v1/api/factuur/model"
             put_resp = client.put(put_url, json=model_payload, headers=hdrs)
             model_res = self._check_response(put_resp)
@@ -2372,13 +3719,15 @@ class WebSessionClient:
                     "Could not schedule PDF invoice regeneration: %s", sched_err
                 )
 
-            return {
-                "success": True,
-                "invoice_id": int(invoice_id),
-                "reference": factuur_obj.get("kenmerk"),
-                "invoice_text": factuur_obj.get("factuurtekst"),
-                "response": model_res,
-            }
+            return self._build_invoice_update_response(
+                invoice_id=int(invoice_id),
+                factuur_obj=factuur_obj,
+                model_res=model_res,
+                has_item_ops=has_item_ops,
+                factuur_items_diff=factuur_items_diff,
+                final_items=final_items,
+                totals=totals,
+            )
         finally:
             if self._http is None:
                 client.close()
@@ -3702,6 +5051,35 @@ class WebSessionClient:
             "updated_invoices": updated_invoices,
         }
 
+    async def async_get_invoice_items(self, invoice_id: int) -> list[dict[str, Any]]:
+        """Async version of get_invoice_items."""
+        url = f"{self.base_url}/v1/api/factuuritem/griditems?factid={int(invoice_id)}"
+        async with self._get_async_client() as client:
+            resp = await client.get(url)
+            raw = self._check_response(resp)
+            return _sort_invoice_items(raw) if isinstance(raw, list) else []
+
+    async def async_get_invoice_model(self, invoice_id: int) -> dict[str, Any]:
+        """Async version of get_invoice_model."""
+        async with self._get_async_client() as client:
+            header_raw = self._check_response(
+                await client.get(f"{self.base_url}/v1/api/factuur/{int(invoice_id)}")
+            )
+            items_raw = self._check_response(
+                await client.get(
+                    f"{self.base_url}/v1/api/factuuritem/griditems?factid={int(invoice_id)}"
+                )
+            )
+            factuur_obj = self._extract_factuur_header(header_raw)
+            items = (
+                _sort_invoice_items(items_raw) if isinstance(items_raw, list) else []
+            )
+            return {
+                "invoice_id": int(invoice_id),
+                "factuur": factuur_obj,
+                "items": items,
+            }
+
     async def async_update_invoice(
         self,
         invoice_id: int,
@@ -3712,36 +5090,90 @@ class WebSessionClient:
         payment_term_days: int | None = None,
         template_id: int | None = None,
         internal_note: str | None = None,
+        in_ex_vat: str | None = None,
+        items: list[dict[str, Any]] | None = None,
+        replace_items: bool = True,
+        add_items: list[dict[str, Any]] | None = None,
+        update_items: list[dict[str, Any]] | None = None,
+        delete_item_ids: list[int] | None = None,
+        delete_item_codes: list[str] | None = None,
+        delete_item_indices: list[int] | None = None,
     ) -> dict[str, Any]:
-        """Update invoice header fields via PUT /v1/api/factuur/model and trigger PDF regeneration."""
+        """Async version of update_invoice (header and/or line-item updates via PUT /v1/api/factuur/model)."""
+        has_item_ops = self._has_invoice_item_operations(
+            items=items,
+            add_items=add_items,
+            update_items=update_items,
+            delete_item_ids=delete_item_ids,
+            delete_item_codes=delete_item_codes,
+            delete_item_indices=delete_item_indices,
+        )
         async with self._get_async_client() as client:
             get_url = f"{self.base_url}/v1/api/factuur/{int(invoice_id)}"
             resp = await client.get(get_url)
             raw_data = self._check_response(resp)
 
-            factuur_obj = (
-                dict(raw_data["factuur"])
-                if isinstance(raw_data, dict) and "factuur" in raw_data
-                else dict(raw_data)
+            factuur_obj = self._apply_invoice_header_updates(
+                self._extract_factuur_header(raw_data),
+                reference=reference,
+                invoice_text=invoice_text,
+                date=date,
+                payment_term_days=payment_term_days,
+                template_id=template_id,
+                internal_note=internal_note,
+                in_ex_vat=in_ex_vat,
             )
 
-            if reference is not None:
-                factuur_obj["kenmerk"] = str(reference)
-            if invoice_text is not None:
-                factuur_obj["factuurtekst"] = str(invoice_text)
-            if date is not None:
-                factuur_obj["datum"] = parse_eb_date_dict(date)
-            if payment_term_days is not None:
-                factuur_obj["betalingstermijn"] = int(payment_term_days)
-            if template_id is not None:
-                factuur_obj["sjabloonId"] = int(template_id)
-            if internal_note is not None:
-                factuur_obj["notitie"] = str(internal_note)
+            factuur_items_diff: dict[str, list[Any]] | None = None
+            final_items: list[dict[str, Any]] | None = None
+            totals: dict[str, float] | None = None
 
-            model_payload = {
-                "factuur": factuur_obj,
-                "factuurItems": {"insert": [], "update": [], "delete": []},
-            }
+            if has_item_ops:
+                grid_url = f"{self.base_url}/v1/api/factuuritem/griditems?factid={int(invoice_id)}"
+                grid_raw = self._check_response(await client.get(grid_url))
+                existing_raw_items = grid_raw if isinstance(grid_raw, list) else []
+
+                ledgers: list[dict[str, Any]] = []
+                if self._needs_invoice_ledger_lookup(
+                    items=items, add_items=add_items, update_items=update_items
+                ):
+                    try:
+                        gbr_resp = self._check_response(
+                            await client.get(
+                                f"{self.base_url}/v1/api/grootboekrekening/selectlist/actief/VWBAL"
+                            )
+                        )
+                        if isinstance(gbr_resp, list):
+                            ledgers = gbr_resp
+                    except WebSessionError:
+                        if not any(
+                            ex.get("grootboekId") is not None
+                            for ex in existing_raw_items
+                        ):
+                            raise
+
+                model_payload, final_items, totals = (
+                    self._finalize_invoice_update_payload(
+                        factuur_obj,
+                        existing_raw_items,
+                        invoice_id=int(invoice_id),
+                        ledgers=ledgers,
+                        items=items,
+                        replace_items=replace_items,
+                        add_items=add_items,
+                        update_items=update_items,
+                        delete_item_ids=delete_item_ids,
+                        delete_item_codes=delete_item_codes,
+                        delete_item_indices=delete_item_indices,
+                    )
+                )
+                factuur_items_diff = model_payload["factuurItems"]
+            else:
+                model_payload = {
+                    "factuur": factuur_obj,
+                    "factuurItems": {"insert": [], "update": [], "delete": []},
+                }
+
             put_url = f"{self.base_url}/v1/api/factuur/model"
             put_resp = await client.put(put_url, json=model_payload)
             model_res = self._check_response(put_resp)
@@ -3756,13 +5188,15 @@ class WebSessionClient:
                     "Could not schedule PDF invoice regeneration: %s", sched_err
                 )
 
-            return {
-                "success": True,
-                "invoice_id": int(invoice_id),
-                "reference": factuur_obj.get("kenmerk"),
-                "invoice_text": factuur_obj.get("factuurtekst"),
-                "response": model_res,
-            }
+            return self._build_invoice_update_response(
+                invoice_id=int(invoice_id),
+                factuur_obj=factuur_obj,
+                model_res=model_res,
+                has_item_ops=has_item_ops,
+                factuur_items_diff=factuur_items_diff,
+                final_items=final_items,
+                totals=totals,
+            )
 
     async def async_get_quote_metadata(self) -> dict[str, Any]:
         """Async version of get_quote_metadata."""

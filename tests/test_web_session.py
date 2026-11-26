@@ -2861,3 +2861,859 @@ def test_proxy_and_cookies_configuration():
     assert "auth-token=jwt_123" in headers["Cookie"]
     assert "SRVRID=srv7" in headers["Cookie"]
     assert "DG=device_guid_1" in headers["Cookie"]
+
+
+# ---------------------------------------------------------------------------
+# Invoice Line-Item Editing & Totals Recalculation Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_sample_invoice_fixture() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    factuur = {
+        "id": 800100,
+        "administratieId": 42,
+        "relatieId": 9001,
+        "factuurnummer": "F00052",
+        "kenmerk": "PROJ-001",
+        "factuurtekst": "Initial scope",
+        "datum": "2026-11-01T00:00:00",
+        "betalingstermijn": 30,
+        "sjabloonId": 10,
+        "inEx": "EX",
+        "bedragExcl": 450.0,
+        "btwLaag": 18.0,
+        "btwHoog": 0.0,
+        "btwHoog21": 52.5,
+        "totaal": 520.5,
+        "notitie": None,
+    }
+    griditems = [
+        {
+            "id": 1001,
+            "administratieId": 42,
+            "factuurId": 800100,
+            "artikelId": None,
+            "aantal": 2.0,
+            "eenheidId": 5,
+            "enkelvoud": "uur",
+            "meervoud": "uren",
+            "code": "IT001",
+            "omschrijving": "Initial Engineering",
+            "btw": "HOOG_VERK_21",
+            "grootboekId": 8010,
+            "kostenplaatsId": 501,
+            "prijsExcl": 100.0,
+            "prijsIncl": 121.0,
+            "volgorde": "0",
+            "kortingIsPerc": True,
+        },
+        {
+            "id": 1002,
+            "administratieId": 42,
+            "factuurId": 800100,
+            "artikelId": None,
+            "aantal": 1.0,
+            "eenheidId": 5,
+            "enkelvoud": "stuk",
+            "meervoud": "stuks",
+            "code": "IT002",
+            "omschrijving": "Low-VAT Material",
+            "btw": "LAAG_VERK_9",
+            "grootboekId": 8010,
+            "kostenplaatsId": 501,
+            "prijsExcl": 200.0,
+            "prijsIncl": 218.0,
+            "volgorde": "1",
+            "kortingIsPerc": True,
+        },
+        {
+            "id": 1003,
+            "administratieId": 42,
+            "factuurId": 800100,
+            "artikelId": None,
+            "aantal": 1.0,
+            "eenheidId": 5,
+            "enkelvoud": "stuk",
+            "meervoud": "stuks",
+            "code": "IT003",
+            "omschrijving": "Obsolete Item",
+            "btw": "HOOG_VERK_21",
+            "grootboekId": 8010,
+            "kostenplaatsId": 502,
+            "prijsExcl": 50.0,
+            "prijsIncl": 60.5,
+            "volgorde": "2",
+            "kortingIsPerc": True,
+        },
+    ]
+    return factuur, griditems
+
+
+@pytest.mark.asyncio
+async def test_update_invoice_header_only_skips_griditems_lookup():
+    """Header-only update_invoice stays backward compatible without touching /griditems."""
+    factuur, _ = _make_sample_invoice_fixture()
+    gets: list[str] = []
+    puts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET":
+            gets.append(url)
+            if url.endswith("/v1/api/factuur/800100"):
+                return httpx.Response(200, json=factuur)
+            if "pdfinvoiceschedule" in url:
+                return httpx.Response(200, json={"scheduled": True})
+        elif request.method == "PUT" and url.endswith("/v1/api/factuur/model"):
+            puts.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": 800100})
+        return httpx.Response(404, json={"error": f"Unexpected {request.method} {url}"})
+
+    client_sync = WebSessionClient(
+        auth_token="tok",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    res_sync = client_sync.update_invoice(
+        800100, reference="PROJ-002", invoice_text="Header Only"
+    )
+    assert res_sync["success"] is True
+    assert not any("griditems" in u for u in gets)
+    assert puts[0]["factuurItems"] == {"insert": [], "update": [], "delete": []}
+    assert puts[0]["factuur"]["bedragExcl"] == 450.0
+
+    gets.clear()
+    puts.clear()
+    client_async = WebSessionClient(
+        auth_token="tok",
+        async_http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    res_async = await client_async.async_update_invoice(800100, reference="PROJ-003")
+    assert res_async["reference"] == "PROJ-003"
+    assert not any("griditems" in u for u in gets)
+    assert puts[0]["factuurItems"] == {"insert": [], "update": [], "delete": []}
+
+
+@pytest.mark.asyncio
+async def test_update_invoice_line_items_insert_update_delete_and_totals():
+    """Verify full insert, patch-update, integer-ID delete, VAT recalc, and PDF refresh (sync & async)."""
+    factuur, griditems = _make_sample_invoice_fixture()
+    call_log: list[str] = []
+    puts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        call_log.append(f"{request.method} {url}")
+        if request.method == "GET":
+            if url.endswith("/v1/api/factuur/800100"):
+                return httpx.Response(200, json=factuur)
+            if "/v1/api/factuuritem/griditems?factid=800100" in url:
+                return httpx.Response(200, json=griditems)
+            if "grootboekrekening/selectlist" in url:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": 8010,
+                            "code": "8000",
+                            "omschrijving": "Omzet hoog",
+                            "categorie": "VW",
+                        },
+                        {
+                            "id": 8020,
+                            "code": "8020",
+                            "omschrijving": "Omzet EU",
+                            "categorie": "VW",
+                        },
+                    ],
+                )
+            if "pdfinvoiceschedule?factuurId=800100" in url:
+                return httpx.Response(200, json={"scheduled": True})
+        elif request.method == "PUT" and url.endswith("/v1/api/factuur/model"):
+            puts.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": 800100, "ok": True})
+        return httpx.Response(404, json={"error": f"Unexpected {request.method} {url}"})
+
+    update_kwargs: dict[str, Any] = {
+        "reference": "PROJ-001-REV",
+        "add_items": [
+            {
+                "description": "Workshop Support",
+                "quantity": 4.0,
+                "price_per_unit": 80.0,
+                "vat_code": "HOOG_VERK_21",
+                "cost_center_id": 503,
+                "code": "IT004",
+            },
+            {
+                "description": "EU Service Line",
+                "quantity": 1.0,
+                "price_per_unit": 100.0,
+                "vat_code": "BI_EU_VERK_D",
+                "ledger_id": 8020,
+                "code": "IT005",
+            },
+        ],
+        "update_items": [
+            {
+                "id": 1001,
+                "quantity": 3.0,
+                "price_per_unit": 150.0,
+                "description": "Updated Engineering",
+                "cost_center_id": 503,
+            },
+            {
+                "index": 1,
+                "price_per_unit": 250.0,
+            },
+        ],
+        "delete_item_ids": [1003],
+    }
+
+    client_sync = WebSessionClient(
+        auth_token="tok",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    res_sync = client_sync.update_invoice(800100, **update_kwargs)
+    assert res_sync["success"] is True
+    assert res_sync["totals"] == {
+        "bedragExcl": 1120.0,
+        "btwLaag": 22.5,
+        "btwHoog": 0.0,
+        "btwHoog21": 161.7,
+        "totaal": 1304.2,
+    }
+    assert res_sync["item_changes"] == {
+        "inserted_count": 2,
+        "updated_count": 2,
+        "deleted_item_ids": [1003],
+        "final_item_count": 4,
+    }
+    assert len(res_sync["items"]) == 4
+
+    payload = puts[-1]
+    diff = payload["factuurItems"]
+    # CRITICAL API INVARIANT: delete MUST be list[int], never dicts!
+    assert diff["delete"] == [1003]
+    assert all(isinstance(x, int) and not isinstance(x, dict) for x in diff["delete"])
+
+    assert len(diff["insert"]) == 2
+    assert diff["insert"][0]["id"] == -1
+    assert diff["insert"][0]["administratieId"] == 42
+    assert diff["insert"][0]["factuurId"] == 800100
+    assert diff["insert"][0]["grootboekId"] == 8010
+    assert diff["insert"][0]["volgorde"] == "2"
+    assert diff["insert"][0]["prijsIncl"] == 96.8
+    assert diff["insert"][1]["id"] == -2
+    assert diff["insert"][1]["grootboekId"] == 8020
+    assert diff["insert"][1]["prijsIncl"] == 100.0
+    assert diff["insert"][1]["volgorde"] == "3"
+
+    assert len(diff["update"]) == 2
+    upd_1001 = next(it for it in diff["update"] if it["id"] == 1001)
+    assert upd_1001["aantal"] == 3.0
+    assert upd_1001["prijsExcl"] == 150.0
+    assert upd_1001["prijsIncl"] == 181.5
+    assert upd_1001["kostenplaatsId"] == 503
+    assert upd_1001["eenheidId"] == 5
+
+    upd_1002 = next(it for it in diff["update"] if it["id"] == 1002)
+    assert upd_1002["prijsExcl"] == 250.0
+    assert upd_1002["prijsIncl"] == 272.5
+
+    assert payload["factuur"]["totaal"] == 1304.2
+    # PDF regeneration must occur after PUT
+    put_pos = next(i for i, c in enumerate(call_log) if "PUT" in c)
+    pdf_pos = next(i for i, c in enumerate(call_log) if "pdfinvoiceschedule" in c)
+    assert pdf_pos > put_pos
+
+    # Async parity + delete_item_codes & delete_item_indices
+    puts.clear()
+    client_async = WebSessionClient(
+        auth_token="tok",
+        async_http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    res_async = await client_async.async_update_invoice(
+        800100,
+        delete_item_codes=["IT002"],
+        delete_item_indices=[2],
+        update_items=[{"code": "IT001", "price_per_unit": 100.0, "quantity": 1.0}],
+    )
+    assert res_async["totals"] == {
+        "bedragExcl": 100.0,
+        "btwLaag": 0.0,
+        "btwHoog": 0.0,
+        "btwHoog21": 21.0,
+        "totaal": 121.0,
+    }
+    assert sorted(puts[-1]["factuurItems"]["delete"]) == [1002, 1003]
+
+
+def test_invoice_vat_modes_discounts_and_reverse_charge():
+    """Verify EX vs IN pricing, percentage/fixed discounts, and reverse-charge zero VAT codes."""
+    from eboekhouden_mcp.web_session.client import (
+        build_invoice_insert_item_payload,
+        recalculate_invoice_totals,
+    )
+
+    # Reverse-charge codes like VERL_VERK_L9 contain '9' but carry 0% VAT
+    rc_item = build_invoice_insert_item_payload(
+        {
+            "description": "Subcontracting reverse-charge",
+            "quantity": 2.0,
+            "price_per_unit": 100.0,
+            "vat_code": "VERL_VERK_L9",
+            "ledger_id": 8000,
+        },
+        invoice_id=10,
+        in_ex_vat="EX",
+    )
+    assert rc_item["prijsExcl"] == 100.0
+    assert rc_item["prijsIncl"] == 100.0
+
+    # IN-VAT pricing splits prijsExcl cleanly and respects percentage discount
+    in_item = build_invoice_insert_item_payload(
+        {
+            "description": "Retail IN-VAT",
+            "quantity": 2.0,
+            "price_per_unit": 121.0,
+            "vat_code": "HOOG_VERK_21",
+            "ledger_id": 8000,
+            "discount": 10.0,
+            "discount_is_percentage": True,
+        },
+        invoice_id=10,
+        in_ex_vat="IN",
+    )
+    assert in_item["prijsExcl"] == 100.0
+    assert in_item["prijsIncl"] == 121.0
+    totals_in = recalculate_invoice_totals([in_item, rc_item], in_ex_vat="IN")
+    # 2 * 121 * 0.9 = 217.80 incl VAT (180.00 excl + 37.80 btwHoog21) + 200.00 RC = 417.80
+    assert totals_in == {
+        "bedragExcl": 380.0,
+        "btwLaag": 0.0,
+        "btwHoog": 0.0,
+        "btwHoog21": 37.8,
+        "totaal": 417.8,
+    }
+
+    # Fixed discount per unit under EX pricing
+    disc_item = build_invoice_insert_item_payload(
+        {
+            "description": "Fixed discount item",
+            "quantity": 2.0,
+            "price_per_unit": 100.0,
+            "vat_code": "HOOG_VERK_21",
+            "ledger_id": 8000,
+            "discount": 15.0,
+            "discount_is_percentage": False,
+        },
+        invoice_id=10,
+        in_ex_vat="EX",
+    )
+    totals_ex = recalculate_invoice_totals([disc_item], in_ex_vat="EX")
+    # Fixed discount per line under EX pricing: (100 * 2) - 15 = 185.00 excl, 38.85 VAT -> 223.85
+    assert totals_ex == {
+        "bedragExcl": 185.0,
+        "btwLaag": 0.0,
+        "btwHoog": 0.0,
+        "btwHoog21": 38.85,
+        "totaal": 223.85,
+    }
+
+
+def test_update_invoice_replace_items_append_and_validation_errors():
+    """Verify replace_items=True/False and strict diff planner error guards."""
+    from eboekhouden_mcp.web_session.client import plan_invoice_items_diff
+
+    _, griditems = _make_sample_invoice_fixture()
+
+    # Full replacement deletes all existing IDs as ints and assigns temp IDs -1, -2
+    diff_replace, final_replace = plan_invoice_items_diff(
+        griditems,
+        invoice_id=800100,
+        administratie_id=42,
+        in_ex_vat="EX",
+        items=[
+            {
+                "description": "New A",
+                "quantity": 1,
+                "price_per_unit": 500,
+                "vat_code": "HOOG_VERK_21",
+            },
+            {
+                "description": "New B",
+                "quantity": 2,
+                "price_per_unit": 50,
+                "vat_code": "LAAG_VERK_9",
+            },
+        ],
+        replace_items=True,
+    )
+    assert diff_replace["delete"] == [1001, 1002, 1003]
+    assert [it["id"] for it in diff_replace["insert"]] == [-1, -2]
+    assert [it["volgorde"] for it in final_replace] == ["0", "1"]
+
+    # Append mode preserves existing items and increments volgorde
+    diff_append, final_append = plan_invoice_items_diff(
+        griditems,
+        invoice_id=800100,
+        administratie_id=42,
+        in_ex_vat="EX",
+        items=[{"description": "Appended", "quantity": 1, "price_per_unit": 100}],
+        replace_items=False,
+    )
+    assert diff_append["delete"] == []
+    assert diff_append["insert"][0]["volgorde"] == "3"
+    assert len(final_append) == 4
+
+    # Cannot combine items with granular ops
+    with pytest.raises(ValueError, match="Cannot combine 'items'"):
+        plan_invoice_items_diff(
+            griditems,
+            invoice_id=800100,
+            administratie_id=42,
+            in_ex_vat="EX",
+            items=[{"description": "X", "price_per_unit": 1}],
+            add_items=[{"description": "Y", "price_per_unit": 1}],
+        )
+
+    # Empty invoice guard when deleting everything
+    with pytest.raises(ValueError, match="at least one line item"):
+        plan_invoice_items_diff(
+            griditems,
+            invoice_id=800100,
+            administratie_id=42,
+            in_ex_vat="EX",
+            delete_item_ids=[1001, 1002, 1003],
+        )
+
+    # Update + delete same ID conflict
+    with pytest.raises(ValueError, match="both updated and deleted"):
+        plan_invoice_items_diff(
+            griditems,
+            invoice_id=800100,
+            administratie_id=42,
+            in_ex_vat="EX",
+            update_items=[{"id": 1001, "quantity": 5}],
+            delete_item_ids=[1001],
+        )
+
+    # Ambiguous code match raises WebSessionError
+    dup_items = [
+        dict(griditems[0], id=2001, code="DUP"),
+        dict(griditems[1], id=2002, code="DUP"),
+    ]
+    with pytest.raises(WebSessionError, match="Multiple invoice line items match code"):
+        plan_invoice_items_diff(
+            dup_items,
+            invoice_id=800100,
+            administratie_id=42,
+            in_ex_vat="EX",
+            update_items=[{"code": "DUP", "quantity": 9}],
+        )
+
+
+@pytest.mark.asyncio
+async def test_get_invoice_tool_enriches_line_items_and_falls_back_gracefully():
+    """GetInvoiceTool attaches FactuurItem IDs when web session succeeds and ignores web errors."""
+    from eboekhouden.models.invoice import Invoice
+    from eboekhouden_mcp.tools.invoices import GetInvoiceTool
+
+    rest_invoice = Invoice.model_validate(
+        {
+            "id": 800100,
+            "invoiceNumber": "F00052",
+            "relationId": 9001,
+            "date": "2026-11-01",
+            "termOfPayment": 30,
+            "templateId": 10,
+            "totalExcl": "300.00",
+            "totalAmount": "363.00",
+            "vatAmount": "63.00",
+            "items": [
+                {
+                    "description": "Line A",
+                    "vatCode": "HOOG_VERK_21",
+                    "ledgerId": 8010,
+                    "quantity": "1",
+                    "pricePerUnit": "100",
+                    "code": "A1",
+                },
+                {
+                    "description": "Line B",
+                    "vatCode": "HOOG_VERK_21",
+                    "ledgerId": 8010,
+                    "quantity": "2",
+                    "pricePerUnit": "100",
+                    "code": "B1",
+                },
+            ],
+        }
+    )
+    rest_client = MagicMock()
+    rest_client.invoices.get.return_value = rest_invoice
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        if "griditems?factid=800100" in str(request.url):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 55502,
+                        "volgorde": "1",
+                        "code": "B1",
+                        "omschrijving": "Line B",
+                    },
+                    {
+                        "id": 55501,
+                        "volgorde": "0",
+                        "code": "A1",
+                        "omschrijving": "Line A",
+                    },
+                ],
+            )
+        return httpx.Response(404)
+
+    web_ok = WebSessionClient(
+        auth_token="tok",
+        async_http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)),
+    )
+    tool = GetInvoiceTool()
+    tool.set_client(web_ok)
+    enriched = await tool.execute(rest_client, {"id": 800100})
+    assert enriched["items"][0]["id"] == 55501
+    assert enriched["items"][0]["volgorde"] == "0"
+    assert enriched["items"][1]["id"] == 55502
+    assert len(enriched["web_items"]) == 2
+
+    # Failure in web_client never breaks REST get_invoice
+    web_fail = WebSessionClient(
+        auth_token="expired",
+        async_http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(401, json={"error": "expired"})
+            )
+        ),
+    )
+    tool.set_client(web_fail)
+    fallback = await tool.execute(rest_client, {"id": 800100})
+    assert fallback["invoice_number"] == "F00052"
+    assert "web_items" not in fallback
+
+
+# ---------------------------------------------------------------------------
+# Persistent Trusted-Device Cookie Jar & Cross-Host Scoping Tests
+# ---------------------------------------------------------------------------
+
+
+def test_persistent_cookie_jar_parse_serialize_filter_and_domain_scoping():
+    """Verify domain-scoped cookies (DG/LG/ISLOGINX/L*/SVTK/EBSRV/SRVRID), deletion, and ephemeral filtering."""
+    import time
+
+    from eboekhouden_mcp.web_session.client import (
+        deserialize_cookie_records,
+        serialize_cookie_records,
+    )
+
+    now = time.time()
+    records = [
+        {
+            "name": "DG",
+            "value": "dev-trust-guid",
+            "domain": "secure.e-boekhouden.nl",
+            "path": "/",
+            "expires": now + 86400 * 365,
+            "secure": True,
+            "http_only": True,
+        },
+        {
+            "name": "EBSRV",
+            "value": "edge-1",
+            "domain": ".e-boekhouden.nl",
+            "path": "/",
+            "expires": now + 86400 * 30,
+            "secure": True,
+            "http_only": True,
+        },
+        {
+            "name": "SRVRID",
+            "value": "9s11",
+            "domain": "secure.e-boekhouden.nl",
+            "path": "/",
+            "expires": None,
+        },
+        {
+            "name": "SRVRID",
+            "value": "7s27",
+            "domain": "secure20.e-boekhouden.nl",
+            "path": "/",
+            "expires": None,
+        },
+        # Ephemeral tokens must never be persisted to disk/keyring
+        {
+            "name": "auth-token",
+            "value": "short-lived-jwt",
+            "domain": ".e-boekhouden.nl",
+            "path": "/",
+        },
+        {
+            "name": "ASPSESSIONIDQWER1234",
+            "value": "asp-tmp",
+            "domain": "secure.e-boekhouden.nl",
+            "path": "/",
+        },
+        # Expired cookie must be pruned
+        {
+            "name": "OLD_TRUST",
+            "value": "stale",
+            "domain": "secure.e-boekhouden.nl",
+            "path": "/",
+            "expires": now - 60,
+        },
+    ]
+    serialized = serialize_cookie_records(records, now_ts=now)
+    parsed = deserialize_cookie_records(serialized, now_ts=now)
+    names_domains = {(r["name"], r["domain"]) for r in parsed}
+    assert ("DG", "secure.e-boekhouden.nl") in names_domains
+    assert ("EBSRV", ".e-boekhouden.nl") in names_domains
+    assert ("SRVRID", "secure.e-boekhouden.nl") in names_domains
+    assert ("SRVRID", "secure20.e-boekhouden.nl") in names_domains
+    assert all(r["name"] != "auth-token" for r in parsed)
+    assert all(not r["name"].startswith("ASPSESSIONID") for r in parsed)
+    assert all(r["name"] != "OLD_TRUST" for r in parsed)
+
+    client = WebSessionClient(auth_token="jwt-live", cookies=serialized)
+    h_sec = client._get_headers(
+        target_url="https://secure.e-boekhouden.nl/bh/inloggen.asp"
+    )
+    h_s20 = client._get_headers(
+        target_url="https://secure20.e-boekhouden.nl/v1/api/factuur/1"
+    )
+    assert "DG=dev-trust-guid" in h_sec["Cookie"]
+    assert "EBSRV=edge-1" in h_sec["Cookie"]
+    assert "SRVRID=9s11" in h_sec["Cookie"]
+    assert "SRVRID=7s27" not in h_sec["Cookie"]
+
+    # secure20 gets its own SRVRID + parent-domain EBSRV, not secure's DG/SRVRID=9s11
+    assert "EBSRV=edge-1" in h_s20["Cookie"]
+    assert "SRVRID=7s27" in h_s20["Cookie"]
+    assert "SRVRID=9s11" not in h_s20["Cookie"]
+    assert "DG=" not in h_s20["Cookie"]
+
+    # Deletion via Max-Age=0 header removes target cookie cleanly
+    del_resp = httpx.Response(
+        200,
+        headers=[("set-cookie", "DG=; Path=/; Max-Age=0")],
+        request=httpx.Request("GET", "https://secure.e-boekhouden.nl/bh/inloggen.asp"),
+    )
+    client._update_cookies_from_response(del_resp, persist_to_keyring=False)
+    h_sec_after = client._get_headers(
+        target_url="https://secure.e-boekhouden.nl/bh/inloggen.asp"
+    )
+    assert "DG=" not in h_sec_after["Cookie"]
+    assert "EBSRV=edge-1" in h_sec_after["Cookie"]
+
+
+@pytest.mark.asyncio
+async def test_cookie_persistence_across_login_whitelist_and_client_recreation(
+    monkeypatch,
+):
+    """Persist DG/LG/ISLOGINX/L*/SVTK/EBSRV/SRVRID to keyring and replay them on next process login."""
+    stored_keyring: dict[str, str] = {}
+    sent_login_cookies: list[str] = []
+    sent_wl_cookies: list[str] = []
+
+    monkeypatch.setattr(
+        "eboekhouden_mcp.config.set_keyring_secret",
+        lambda svc, key, val: stored_keyring.__setitem__(f"{svc}:{key}", val),
+    )
+    monkeypatch.setattr(
+        "eboekhouden_mcp.config.get_keyring_secret",
+        lambda svc, key: stored_keyring.get(f"{svc}:{key}"),
+    )
+
+    def login_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        cookie_hdr = request.headers.get("cookie", "")
+        if "/v1/api/auth/login" in url:
+            return httpx.Response(503, text="Use V1 hybrid login")
+        if "inloggen.asp" in url and request.method == "GET":
+            sent_login_cookies.append(cookie_hdr)
+            return httpx.Response(
+                200,
+                text='<form name="frm"><input name="txtFormCheck" value="fc-123"></form>',
+                headers=[
+                    ("set-cookie", "SRVRID=9s11; Path=/; Secure"),
+                    (
+                        "set-cookie",
+                        "EBSRV=srv-a; Domain=.e-boekhouden.nl; Path=/; Secure",
+                    ),
+                ],
+            )
+        if "inloggen.asp" in url and request.method == "POST":
+            sent_login_cookies.append(cookie_hdr)
+            return httpx.Response(
+                200,
+                headers=[
+                    (
+                        "set-cookie",
+                        "DG=trusted-device-1; Max-Age=31536000; Path=/; HttpOnly; Secure",
+                    ),
+                    (
+                        "set-cookie",
+                        "LG=lg-token-1; Max-Age=31536000; Path=/; HttpOnly; Secure",
+                    ),
+                    (
+                        "set-cookie",
+                        "ISLOGINX=1; Max-Age=31536000; Path=/; HttpOnly; Secure",
+                    ),
+                    (
+                        "set-cookie",
+                        "L999=1; Max-Age=31536000; Path=/; HttpOnly; Secure",
+                    ),
+                    (
+                        "set-cookie",
+                        "SVTK=svtk-val; Max-Age=31536000; Path=/; HttpOnly; Secure",
+                    ),
+                    (
+                        "set-cookie",
+                        "ASPSESSIONIDABCD=ephemeral-id; Path=/",
+                    ),
+                    (
+                        "set-cookie",
+                        "auth-token=jwt-persistent-check; Domain=.e-boekhouden.nl; Path=/",
+                    ),
+                ],
+                text="<html>window.location='/bh/default.asp';</html>",
+            )
+        if "/v1/api/loginwhitelist/whitelist" in url:
+            sent_wl_cookies.append(cookie_hdr)
+            return httpx.Response(
+                200,
+                text='"Success"',
+                headers=[
+                    (
+                        "set-cookie",
+                        "DG=trusted-device-2; Max-Age=31536000; Path=/; HttpOnly; Secure",
+                    ),
+                ],
+            )
+        return httpx.Response(404)
+
+    # First process: logs in & persists cookies to keyring
+    c1 = WebSessionClient(
+        username="user@example.com",
+        password="secret",
+        persist_to_keyring=True,
+        http_client=httpx.Client(transport=httpx.MockTransport(login_handler)),
+    )
+    tok1 = c1.login(persist_to_keyring=True)
+    assert tok1 == "jwt-persistent-check"
+    saved_cookies_json = stored_keyring.get("eboekhouden_mcp:web_session_cookies", "")
+    assert saved_cookies_json
+    assert "trusted-device-1" in saved_cookies_json
+    assert "jwt-persistent-check" not in saved_cookies_json
+    assert "ASPSESSIONID" not in saved_cookies_json
+
+    # Simulate new MCP server process loading keyring secrets
+    cfg = MCPConfig(
+        secret_token="api-key",
+        enable_web_session=True,
+        _env_file=None,
+    )
+    assert cfg.web_session_cookies is not None
+    assert "trusted-device-1" in cfg.web_session_cookies.get_secret_value()
+
+    from eboekhouden_mcp.web_session.tools import _resolve_web_client
+
+    monkeypatch.delenv("EBOEKHOUDEN_MCP_WEB_SESSION_TOKEN", raising=False)
+    monkeypatch.delenv("EBOEKHOUDEN_MCP_WEB_USERNAME", raising=False)
+    monkeypatch.delenv("EBOEKHOUDEN_MCP_WEB_PASSWORD", raising=False)
+    monkeypatch.delenv("EBOEKHOUDEN_MCP_WEB_SESSION_COOKIES", raising=False)
+    resolved = _resolve_web_client()
+    assert resolved.cookies.get("DG") == "trusted-device-1"
+
+    # Second process (async) receives persisted cookies and sends them on login/whitelist
+    sent_login_cookies.clear()
+    c2 = WebSessionClient(
+        username="user@example.com",
+        password="secret",
+        persist_to_keyring=True,
+        cookies=saved_cookies_json,
+        async_http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(login_handler)
+        ),
+    )
+    tok2 = await c2.async_login(persist_to_keyring=True)
+    assert tok2 == "jwt-persistent-check"
+    assert any(
+        "EBSRV=srv-a" in c
+        and "SRVRID=9s11" in c
+        and "DG=trusted-device-1" in c
+        and "SVTK=svtk-val" in c
+        for c in sent_login_cookies
+    )
+
+    # async_whitelist_ip sends persisted cookies cleanly and updates DG in keyring
+    c2.auth_token = "stale-expired-token"
+    wl_res = await c2.async_whitelist_ip("WL-CODE-99")
+    assert wl_res["status"] == "Success"
+    assert wl_res["auto_login"] is True
+    assert any("EBSRV=srv-a" in c for c in sent_wl_cookies)
+    assert "trusted-device-2" in stored_keyring["eboekhouden_mcp:web_session_cookies"]
+    # Post-whitelist auto-login succeeded with fresh token
+    assert c2.auth_token == "jwt-persistent-check"
+
+    # If post-whitelist auto-login fails, auto_login is False
+    fail_login_flag = {"fail": False}
+
+    def wl_fail_handler(request: httpx.Request) -> httpx.Response:
+        if "/v1/api/loginwhitelist/whitelist" in str(request.url):
+            return httpx.Response(200, text='"Success"')
+        fail_login_flag["fail"] = True
+        return httpx.Response(
+            403,
+            json={"errorType": "ip_verification", "message": "Still blocked"},
+        )
+
+    c3 = WebSessionClient(
+        auth_token="stale-expired-token",
+        username="user@example.com",
+        password="secret",
+        async_http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(wl_fail_handler)
+        ),
+    )
+    res_fail = await c3.async_whitelist_ip("WL-CODE-100")
+    assert res_fail["status"] == "Success"
+    assert res_fail["auto_login"] is False
+    assert fail_login_flag["fail"] is True
+
+
+def test_server_wires_web_session_cookies_and_get_invoice_tool():
+    """EBoekhoudenMCPServer passes persistent cookies to WebSessionClient and wires GetInvoiceTool."""
+    from eboekhouden_mcp.web_session.client import serialize_cookie_records
+
+    cookies_json = serialize_cookie_records(
+        [
+            {
+                "name": "DG",
+                "value": "server-device-guid",
+                "domain": "secure.e-boekhouden.nl",
+                "path": "/",
+            }
+        ]
+    )
+    cfg = MCPConfig(
+        secret_token="api-key",
+        enable_web_session=True,
+        web_session_token=SecretStr("tok"),
+        web_session_cookies=SecretStr(cookies_json),
+        _env_file=None,
+    )
+    server = EBoekhoudenMCPServer(cfg)
+    upd_tool = server.registry.get("update_invoice")
+    get_tool = server.registry.get("get_invoice")
+    assert upd_tool is not None and upd_tool._web_client is not None
+    assert get_tool is not None and get_tool._web_client is upd_tool._web_client
+    assert get_tool._web_client.cookies.get("DG") == "server-device-guid"

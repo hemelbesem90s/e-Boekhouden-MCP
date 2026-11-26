@@ -117,6 +117,7 @@ def migrate_macos_keychain_acl(
     for account in (
         "secret_token",
         "web_session_token",
+        "web_session_cookies",
         "web_username",
         "web_password",
         "web_totp_secret",
@@ -175,6 +176,10 @@ class MCPConfig(BaseSettings):
     web_session_token: SecretStr | None = Field(
         default=None,
         validation_alias="EBOEKHOUDEN_MCP_WEB_SESSION_TOKEN",
+    )
+    web_session_cookies: SecretStr | None = Field(
+        default=None,
+        validation_alias="EBOEKHOUDEN_MCP_WEB_SESSION_COOKIES",
     )
     web_username: str | None = Field(
         default=None,
@@ -238,6 +243,11 @@ class MCPConfig(BaseSettings):
             or d.get("EBOEKHOUDEN_MCP_WEB_SESSION_TOKEN")
             or os.environ.get("EBOEKHOUDEN_MCP_WEB_SESSION_TOKEN")
         )
+        web_cookies = (
+            d.get("web_session_cookies")
+            or d.get("EBOEKHOUDEN_MCP_WEB_SESSION_COOKIES")
+            or os.environ.get("EBOEKHOUDEN_MCP_WEB_SESSION_COOKIES")
+        )
         web_user = (
             d.get("web_username")
             or d.get("EBOEKHOUDEN_MCP_WEB_USERNAME")
@@ -267,6 +277,12 @@ class MCPConfig(BaseSettings):
                         )
                         if keyring_web_token:
                             d["web_session_token"] = keyring_web_token
+                    if not web_cookies:
+                        keyring_web_cookies = get_keyring_secret(
+                            service_name, "web_session_cookies"
+                        )
+                        if keyring_web_cookies:
+                            d["web_session_cookies"] = keyring_web_cookies
                     if not web_user:
                         keyring_web_user = get_keyring_secret(
                             service_name, "web_username"
