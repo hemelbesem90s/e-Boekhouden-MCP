@@ -758,6 +758,7 @@ def verify_user_presence(
                 if (time.monotonic() - _LAST_VERIFIED_MONOTONIC) < ttl_seconds:
                     return True
 
+    res: bool = False
     try:
         if sys.platform == "win32":
             res = verify_windows(prompt_message, timeout_seconds=timeout_seconds)
